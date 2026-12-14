@@ -48,6 +48,18 @@
         <help>Optional. Comma-separated CIDR allow-list for API clients (e.g. 192.168.1.0/24,10.0.0.5). Empty allows all.</help>
     </field>
     <field>
+        <id>general.mcp_enabled</id>
+        <label>Enable MCP Endpoint</label>
+        <type>checkbox</type>
+        <help>Expose an MCP (Model Context Protocol) server at POST /mcp for AI agents, with OAuth 2.1 and per-agent tokens. Off by default; agents authenticate separately from the API token and only see tools for their granted scopes (read/send/admin).</help>
+    </field>
+    <field>
+        <id>general.mcp_base_url</id>
+        <label>MCP Base URL</label>
+        <type>text</type>
+        <help>Optional. External base URL for MCP/OAuth discovery when behind a proxy or accessed under a stable hostname (e.g. http://fw.lan:9510). Defaults to the request host.</help>
+    </field>
+    <field>
         <id>general.skip_history_sync</id>
         <label>Skip History Sync</label>
         <type>checkbox</type>

@@ -169,6 +169,39 @@ print(json.dumps(d))')" \
             api POST /api/v1/send/text
         ;;
     webhooktest) api POST /api/v1/webhook/test ;;
+    mcp-agents)  api GET /api/v1/mcp/agents ;;
+    mcp-agent-add)
+        NAME="${2:-}"; SCOPES="${3:-read}"
+        API_BODY="$(NAME="$NAME" SCOPES="$SCOPES" python3 -c 'import json,os; print(json.dumps({"name": os.environ["NAME"], "scopes": [s for s in os.environ["SCOPES"].replace(",", " ").split()]}))')" \
+            api POST /api/v1/mcp/agents
+        ;;
+    mcp-agent-revoke)
+        NAME="${2:-}"
+        API_BODY="$(NAME="$NAME" python3 -c 'import json,os; print(json.dumps({"name": os.environ["NAME"]}))')" \
+            api POST /api/v1/mcp/agents/revoke
+        ;;
+    mcp-clients) api GET /api/v1/mcp/clients ;;
+    mcp-client-revoke)
+        CLIENT_ID="${2:-}"
+        API_BODY="$(CID="$CLIENT_ID" python3 -c 'import json,os; print(json.dumps({"client_id": os.environ["CID"]}))')" \
+            api POST /api/v1/mcp/clients/revoke
+        ;;
+    mcp-pending) api GET /api/v1/mcp/pending ;;
+    mcp-approve)
+        REQUEST_ID="${2:-}"; SCOPES="${3:-}"
+        API_BODY="$(RID="$REQUEST_ID" SCOPES="$SCOPES" python3 -c 'import json,os
+d={"request_id": os.environ["RID"], "decision": "approve"}
+s=[x for x in os.environ.get("SCOPES","").replace(",", " ").split() if x]
+if s:
+    d["scopes"]=s
+print(json.dumps(d))')" \
+            api POST /api/v1/mcp/approve
+        ;;
+    mcp-deny)
+        REQUEST_ID="${2:-}"
+        API_BODY="$(RID="$REQUEST_ID" python3 -c 'import json,os; print(json.dumps({"request_id": os.environ["RID"], "decision": "deny"}))')" \
+            api POST /api/v1/mcp/approve
+        ;;
     *)
         echo "{\"ok\":false,\"error\":\"unknown action: ${ACTION}\"}"
         exit 1

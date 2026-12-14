@@ -22,6 +22,8 @@ load_rc_config $name
 : ${whatsappbridge_webhook_url:=""}
 : ${whatsappbridge_webhook_secret:=""}
 : ${whatsappbridge_allowed_cidr:=""}
+: ${whatsappbridge_mcp_enabled:="0"}
+: ${whatsappbridge_mcp_base_url:=""}
 
 pidfile=/var/run/whatsappbridge.pid
 procname=/usr/local/bin/whatsappbridge-daemon
@@ -56,6 +58,12 @@ whatsappbridge_start()
     fi
     if [ -n "${whatsappbridge_allowed_cidr}" ]; then
         export WHATSAPP_ALLOWED_CIDR="${whatsappbridge_allowed_cidr}"
+    fi
+    if [ "${whatsappbridge_mcp_enabled}" = "1" ]; then
+        export WHATSAPP_MCP_ENABLED="1"
+    fi
+    if [ -n "${whatsappbridge_mcp_base_url}" ]; then
+        export WHATSAPP_MCP_BASE_URL="${whatsappbridge_mcp_base_url}"
     fi
     /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
 }

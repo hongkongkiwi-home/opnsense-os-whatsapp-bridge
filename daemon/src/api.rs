@@ -80,11 +80,6 @@ async fn media_download(
     }
 }
 
-/// Parses `to`/`chat`/`sender` style strings into JIDs.
-fn parse_jid_param(raw: &str) -> Result<whatsapp_rust::Jid, String> {
-    parse_target(raw)
-}
-
 async fn send_reaction(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
     let Some(to) = body.get("to").and_then(|v| v.as_str()) else {
         return bad_request("missing 'to' field".into());
@@ -259,6 +254,7 @@ async fn groups(State(state): State<SharedState>) -> Response {
 type SharedState = Arc<AppState>;
 
 pub fn router(state: SharedState) -> Router {
+    // Master-token protected REST + admin endpoints.
     let protected = Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/config", get(config_dump))
@@ -278,11 +274,29 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/messages", get(messages))
         .route("/api/v1/events", get(events))
         .route("/api/v1/webhook/test", post(webhook_test))
+        // MCP administration (agent tokens + OAuth approval queue).
+        .route(
+            "/api/v1/mcp/agents",
+            get(mcp_agents_list).post(mcp_agent_create),
+        )
+        .route("/api/v1/mcp/agents/revoke", post(mcp_agent_revoke))
+        .route("/api/v1/mcp/clients", get(mcp_clients_list))
+        .route("/api/v1/mcp/clients/revoke", post(mcp_client_revoke))
+        .route("/api/v1/mcp/pending", get(mcp_pending_list))
+        .route("/api/v1/mcp/approve", post(mcp_approve))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
+    // MCP + OAuth endpoints carry their own (scoped) auth; only mounted when
+    // WHATSAPP_MCP_ENABLED=1 so the feature is off by default.
+    let mcp = if state.cfg.mcp_enabled {
+        crate::mcp::router(state.clone())
+    } else {
+        Router::new()
+    };
     Router::new()
         .route("/healthz", get(health))
         .route("/", get(webui))
         .merge(protected)
+        .merge(mcp)
         .with_state(state)
 }
 
@@ -488,7 +502,8 @@ async fn logout(State(state): State<SharedState>) -> Response {
         .into_response()
 }
 
-fn parse_target(raw: &str) -> Result<whatsapp_rust::Jid, String> {
+/// Parses `to`/`chat`/`sender` style strings into JIDs. Shared with the MCP tools.
+pub(crate) fn parse_target(raw: &str) -> Result<whatsapp_rust::Jid, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("target jid is empty".into());
@@ -723,4 +738,211 @@ async fn events(
             .map(|value| Ok(axum::response::sse::Event::default().data(value.to_string())))
     });
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+}
+
+// ------------------------------------------------------- MCP admin endpoints
+//
+// These stay behind the master API token so the OPNsense UI and the ctl
+// script can manage agent tokens and approve OAuth requests even though the
+// MCP endpoint itself uses separate, scoped credentials.
+
+fn mcp_store_or_conflict(state: &SharedState) -> Result<std::sync::Arc<crate::mcp_auth::McpStore>, Response> {
+    state
+        .mcp
+        .clone()
+        .ok_or_else(|| conflict("mcp endpoint is disabled (WHATSAPP_MCP_ENABLED)".into()))
+}
+
+async fn mcp_agents_list(State(state): State<SharedState>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let agents: Vec<Value> = store
+        .list_agents()
+        .iter()
+        .map(|a| {
+            json!({
+                "name": a.name,
+                "scopes": a.scopes,
+                "enabled": a.enabled,
+                "created_unix": a.created_unix,
+                "token_prefix": a.token.chars().take(12).collect::<String>(),
+            })
+        })
+        .collect();
+    Json(json!({"ok": true, "agents": agents})).into_response()
+}
+
+async fn mcp_agent_create(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let scopes = match body.get("scopes").and_then(|v| v.as_array()) {
+        Some(items) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect::<Vec<_>>(),
+        None => vec!["read".to_string()],
+    };
+    let scopes = match crate::mcp_auth::parse_scopes(&scopes.join(" ")) {
+        Ok(s) => s,
+        Err(e) => return bad_request(e),
+    };
+    match store.create_agent(name, &scopes) {
+        Ok(agent) => {
+            log::info!(
+                "mcp agent '{}' created with scopes [{}] (admin: {})",
+                agent.name,
+                agent.scopes.join(","),
+                crate::mcp_auth::has_scope(&agent.scopes, "admin")
+            );
+            // The full token is returned exactly once, at creation.
+            Json(json!({
+                "ok": true,
+                "agent": {
+                    "name": agent.name,
+                    "token": agent.token,
+                    "scopes": agent.scopes,
+                    "enabled": agent.enabled,
+                }
+            }))
+            .into_response()
+        }
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn mcp_agent_revoke(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    match store.revoke_agent(name) {
+        Ok(true) => {
+            log::info!("mcp agent '{}' revoked", name);
+            Json(json!({"ok": true, "revoked": name})).into_response()
+        }
+        Ok(false) => not_found(format!("no agent named '{name}'")),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn mcp_clients_list(State(state): State<SharedState>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let now = crate::mcp_auth::now_unix();
+    let clients: Vec<Value> = store
+        .list_clients()
+        .iter()
+        .map(|c| {
+            json!({
+                "client_id": c.client_id,
+                "client_name": c.client_name,
+                "redirect_uris": c.redirect_uris,
+                "created_unix": c.created_unix,
+                "active_tokens": store.client_token_count(&c.client_id, now),
+            })
+        })
+        .collect();
+    Json(json!({"ok": true, "clients": clients})).into_response()
+}
+
+async fn mcp_client_revoke(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let client_id = body.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
+    match store.revoke_client(client_id) {
+        Ok(true) => {
+            log::info!("mcp oauth client '{}' revoked", client_id);
+            Json(json!({"ok": true, "revoked": client_id})).into_response()
+        }
+        Ok(false) => not_found(format!("no oauth client '{client_id}'")),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn mcp_pending_list(State(state): State<SharedState>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let pending: Vec<Value> = store
+        .list_pending()
+        .iter()
+        .map(|p| {
+            json!({
+                "request_id": p.request_id,
+                "client_id": p.client_id,
+                "client_name": p.client_name,
+                "redirect_uri": p.redirect_uri,
+                "scope": p.scope,
+                "resource": p.resource,
+                "expires_unix": p.expires_unix,
+            })
+        })
+        .collect();
+    Json(json!({"ok": true, "pending": pending})).into_response()
+}
+
+async fn mcp_approve(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let store = match mcp_store_or_conflict(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let request_id = body.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+    let decision = body.get("decision").and_then(|v| v.as_str()).unwrap_or("approve");
+    if decision == "deny" {
+        return match store.deny_pending(request_id) {
+            Ok(true) => Json(json!({"ok": true, "denied": request_id})).into_response(),
+            Ok(false) => not_found(format!("no pending request '{request_id}'")),
+            Err(e) => bad_request(e),
+        };
+    }
+    let scopes_override = body.get("scopes").and_then(|v| v.as_array()).map(|items| {
+        items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect::<Vec<_>>()
+    });
+    if let Some(scopes) = &scopes_override {
+        for s in scopes {
+            if !crate::mcp_auth::SCOPES.contains(&s.as_str()) {
+                return bad_request(format!("unsupported scope '{s}'"));
+            }
+        }
+    }
+    match store.approve_pending(request_id, scopes_override.as_deref()) {
+        Ok((code, redirect_uri, oauth_state)) => {
+            log::info!("mcp oauth request '{}' approved (scope: {})", request_id, code.scope);
+            // Build the full redirect URL so an admin can recover a client
+            // whose waiting page was already closed.
+            let sep = if redirect_uri.contains('?') { '&' } else { '?' };
+            let mut redirect_url = format!("{redirect_uri}{sep}code={}", code.code);
+            if !oauth_state.is_empty() {
+                redirect_url.push_str(&format!("&state={}", oauth_state));
+            }
+            Json(json!({
+                "ok": true,
+                "approved": request_id,
+                "code": code.code,
+                "redirect_uri": redirect_uri,
+                "redirect_url": redirect_url,
+                "expires_unix": code.expires_unix,
+            }))
+            .into_response()
+        }
+        Err(e) => bad_request(e),
+    }
+}
+
+fn not_found(msg: String) -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": msg}))).into_response()
 }

@@ -26,6 +26,11 @@ pub struct Config {
     pub message_retention: usize,
     /// Optional CIDR allow-list for API access (WHATSAPP_ALLOWED_CIDR, comma separated).
     pub allowed_cidrs: Vec<(IpAddr, u8)>,
+    /// Expose the MCP endpoint for AI agents (WHATSAPP_MCP_ENABLED, default off).
+    pub mcp_enabled: bool,
+    /// External base URL for MCP/OAuth metadata when behind a proxy or
+    /// accessed under a stable hostname (WHATSAPP_MCP_BASE_URL, e.g. http://fw.lan:9510).
+    pub mcp_base_url: Option<String>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -76,6 +81,9 @@ impl Config {
             .parse()
             .map_err(|_| format!("invalid WHATSAPP_MESSAGE_RETENTION '{retention_raw}'"))?;
         let cidrs = parse_cidrs(&env_or("WHATSAPP_ALLOWED_CIDR", ""))?;
+        let mcp_base_url = std::env::var("WHATSAPP_MCP_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         Ok(Self {
             listen,
             token: std::env::var("WHATSAPP_TOKEN").ok().filter(|v| !v.trim().is_empty()),
@@ -90,6 +98,8 @@ impl Config {
             skip_history_sync: env_or("WHATSAPP_SKIP_HISTORY_SYNC", "1") == "1",
             message_retention: message_retention.clamp(10, 100_000),
             allowed_cidrs: cidrs,
+            mcp_enabled: env_or("WHATSAPP_MCP_ENABLED", "0").trim() == "1",
+            mcp_base_url,
             data_dir,
         })
     }
@@ -168,6 +178,8 @@ mod tests {
             skip_history_sync: true,
             message_retention: 100,
             allowed_cidrs: cfg_parse,
+            mcp_enabled: false,
+            mcp_base_url: None,
         };
         assert!(cfg.ip_allowed(ip));
         assert!(cfg.ip_allowed(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));

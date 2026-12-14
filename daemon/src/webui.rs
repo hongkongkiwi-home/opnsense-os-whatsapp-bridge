@@ -266,6 +266,34 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
       <span class="mono">/api/v1/send/media</span> in the README.</p>
     </div>
 
+    <!-- mcp -->
+    <div class="card" id="card-mcp">
+      <h2>MCP for AI agents <span class="badge" id="mcp-state">checking…</span></h2>
+      <p class="hint" style="margin-top:0">Agents connect to <span class="mono">/mcp</span> with their own
+      scoped tokens (read / send / admin) — not the API token above. OAuth clients register via the
+      MCP spec and wait here for approval. Enable the endpoint in
+      <b>Services → WhatsApp Bridge → Enable MCP Endpoint</b>.</p>
+
+      <div id="mcp-pending-box" style="display:none">
+        <p class="hint" style="margin-bottom:6px"><b>Pending OAuth approvals</b> — approve to let the
+        client complete its flow (its waiting page redirects automatically):</p>
+        <div id="mcp-pending" class="feed" style="max-height:180px"></div>
+      </div>
+
+      <div class="row" style="margin-top:14px">
+        <input id="mcp-agent-name" placeholder="agent name (e.g. claude-home)" style="min-width:220px">
+        <select id="mcp-agent-scopes" style="min-width:160px">
+          <option value="read">read-only</option>
+          <option value="read send">read + send</option>
+          <option value="read send admin">full (admin)</option>
+        </select>
+        <button class="ghost" id="btn-mcp-add">Add agent token</button>
+      </div>
+      <div class="banner ok" id="mcp-token-banner"></div>
+      <div class="feed" id="mcp-agents" style="margin-top:10px;max-height:200px"></div>
+      <div class="feed" id="mcp-clients" style="margin-top:6px;max-height:160px"></div>
+    </div>
+
     <div class="grid2">
       <div class="card">
         <h2>Recent messages <span class="badge" id="msg-count">0</span></h2>
@@ -633,11 +661,157 @@ $('btn-curl').onclick = () => {
   el.classList.toggle('hidden');
 };
 
+// ------------------------------------------------------------------ mcp admin
+
+let mcpEnabled = null; // tri-state: null unknown
+
+async function mcpCall(path, opts = {}) {
+  const d = await api(path, opts);
+  if (d.ok === false && /disabled/i.test(d.error || '')) {
+    mcpEnabled = false;
+    return null;
+  }
+  mcpEnabled = true;
+  return d;
+}
+
+function mcpRow(left, right, actions) {
+  const div = document.createElement('div');
+  div.className = 'msgrow';
+  div.style.gridTemplateColumns = '1fr auto';
+  const l = document.createElement('div');
+  l.innerHTML = left;
+  div.appendChild(l);
+  const r = document.createElement('div');
+  r.className = 'row';
+  r.style.marginTop = '0';
+  (actions || []).forEach(a => {
+    const b = document.createElement('button');
+    b.className = a.danger ? 'danger' : 'ghost';
+    b.style.padding = '4px 10px';
+    b.style.fontSize = '11.5px';
+    b.textContent = a.label;
+    b.onclick = a.onclick;
+    r.appendChild(b);
+  });
+  div.appendChild(r);
+  return div;
+}
+
+async function refreshMcp() {
+  try {
+    const [pend, agents, clients] = await Promise.all([
+      mcpCall('/api/v1/mcp/pending'),
+      mcpCall('/api/v1/mcp/agents'),
+      mcpCall('/api/v1/mcp/clients')
+    ]);
+    const st = $('mcp-state');
+    if (mcpEnabled === false) {
+      st.textContent = 'disabled';
+      st.className = 'badge';
+      return;
+    }
+    st.textContent = 'enabled';
+    st.className = 'badge ok';
+
+    // pending approvals
+    const plist = (pend && pend.pending) || [];
+    const pbox = $('mcp-pending');
+    pbox.innerHTML = '';
+    $('mcp-pending-box').style.display = plist.length ? '' : 'none';
+    plist.forEach(p => {
+      pbox.appendChild(mcpRow(
+        '<span class="who">' + esc(p.client_name) + '</span> ' +
+        '<span class="txt">requests <b>' + esc(p.scope) + '</b> · id <span class="mono">' + esc(p.request_id) + '</span></span>',
+        '', [
+          { label: 'Approve', onclick: () => mcpDecide(p.request_id, 'approve', p.scope) },
+          { label: 'Deny', danger: true, onclick: () => mcpDecide(p.request_id, 'deny') }
+        ]));
+    });
+
+    // agent tokens
+    const alist = (agents && agents.agents) || [];
+    const abox = $('mcp-agents');
+    abox.innerHTML = '';
+    if (!alist.length) abox.innerHTML = '<div class="hint">No agent tokens yet.</div>';
+    alist.forEach(a => {
+      abox.appendChild(mcpRow(
+        '<span class="who">' + esc(a.name) + '</span> ' +
+        '<span class="txt"><span class="mono">' + esc((a.scopes || []).join(' ')) + '</span>' +
+        (a.enabled ? '' : ' <span class="tag err">disabled</span>') + '</span>',
+        '', [
+          { label: 'Revoke', danger: true, onclick: async () => {
+              if (!confirm('Revoke agent token "' + a.name + '"?')) return;
+              await mcpCall('/api/v1/mcp/agents/revoke', { method: 'POST', body: JSON.stringify({ name: a.name }) });
+              toast('Agent revoked.', 'warn');
+              refreshMcp();
+            } }
+        ]));
+    });
+
+    // oauth clients
+    const clist = (clients && clients.clients) || [];
+    const cbox = $('mcp-clients');
+    cbox.innerHTML = '';
+    clist.forEach(c => {
+      cbox.appendChild(mcpRow(
+        '<span class="who">' + esc(c.client_name || 'oauth client') + '</span> ' +
+        '<span class="txt">oauth · ' + (c.active_tokens || 0) + ' live token(s) · ' +
+        '<span class="mono">' + esc((c.client_id || '').slice(0, 18)) + '…</span></span>',
+        '', [
+          { label: 'Revoke', danger: true, onclick: async () => {
+              if (!confirm('Revoke this OAuth client and all its tokens?')) return;
+              await mcpCall('/api/v1/mcp/clients/revoke', { method: 'POST', body: JSON.stringify({ client_id: c.client_id }) });
+              toast('Client revoked.', 'warn');
+              refreshMcp();
+            } }
+        ]));
+    });
+  } catch (e) { /* endpoint absent in older daemons */ }
+}
+
+async function mcpDecide(requestId, decision, scope) {
+  const body = { request_id: requestId, decision };
+  if (decision === 'approve' && scope) {
+    const narrowed = prompt('Grant scopes (space separated, may narrow):', scope);
+    if (narrowed === null) return;
+    body.scopes = narrowed.trim().split(/\s+/).filter(Boolean);
+  }
+  const d = await mcpCall('/api/v1/mcp/approve', { method: 'POST', body: JSON.stringify(body) });
+  if (!d || !d.ok) { toast((d && d.error) || 'Failed.', 'err'); return; }
+  if (decision === 'approve' && d.redirect_url) {
+    const banner = $('mcp-token-banner');
+    banner.textContent = 'Approved. If the client tab already closed, hand it this recovery URL: ' + d.redirect_url;
+    banner.style.display = 'block';
+    if (navigator.clipboard) navigator.clipboard.writeText(d.redirect_url);
+  } else {
+    toast('Request denied.', 'warn');
+  }
+  refreshMcp();
+}
+
+$('btn-mcp-add').onclick = async () => {
+  const name = $('mcp-agent-name').value.trim();
+  if (!name) { toast('Enter an agent name.', 'warn'); return; }
+  const scopes = $('mcp-agent-scopes').value.trim().split(/\s+/);
+  if (scopes.includes('admin') && !confirm('Grant FULL admin access (pairing, logout, delete messages) to "' + name + '"?')) return;
+  const d = await mcpCall('/api/v1/mcp/agents', { method: 'POST', body: JSON.stringify({ name, scopes }) });
+  if (!d || !d.ok) { toast((d && d.error) || 'Failed.', 'err'); return; }
+  const banner = $('mcp-token-banner');
+  banner.textContent = 'Token for "' + d.agent.name + '" (shown once): ' + d.agent.token;
+  banner.style.display = 'block';
+  if (navigator.clipboard) navigator.clipboard.writeText(d.agent.token);
+  $('mcp-agent-name').value = '';
+  toast('Agent added — token copied to clipboard.', 'ok');
+  refreshMcp();
+};
+
 if (!token) showTokenGate();
-else { refreshAll(); connectSse(); }
+else { refreshAll(); connectSse(); setInterval(refreshMcp, 8000); }
 
 async function refreshAll() {
   try { await refreshStatus(); } catch (e) { return; }
+  refreshMcp();
   connectSse();
 }
 </script>

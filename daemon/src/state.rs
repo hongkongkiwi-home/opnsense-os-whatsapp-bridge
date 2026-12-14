@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use whatsapp_rust::bot::BotHandle;
 
@@ -72,6 +72,9 @@ pub struct AppState {
     /// Set right before a user-initiated logout so server-side LoggedOut
     /// events during that flow do not trigger auto-recovery.
     pub manual_logout_until: std::sync::atomic::AtomicU64,
+    /// MCP credential store (agent tokens + OAuth), present only when the
+    /// MCP endpoint is enabled via WHATSAPP_MCP_ENABLED.
+    pub mcp: Option<Arc<crate::mcp_auth::McpStore>>,
     started: Instant,
     inner: Mutex<Inner>,
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
@@ -85,6 +88,9 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let state = Self {
+            mcp: cfg
+                .mcp_enabled
+                .then(|| Arc::new(crate::mcp_auth::McpStore::new(&cfg.data_dir.clone()))),
             cfg,
             token,
             http,
@@ -97,6 +103,13 @@ impl AppState {
         };
         state.load_persisted_messages();
         state
+    }
+
+    /// The MCP credential store; only present when the MCP endpoint is on.
+    pub fn mcp_store(&self) -> Arc<crate::mcp_auth::McpStore> {
+        self.mcp
+            .clone()
+            .expect("mcp store accessed while MCP is disabled")
     }
 
     pub fn broadcast(&self, value: serde_json::Value) {

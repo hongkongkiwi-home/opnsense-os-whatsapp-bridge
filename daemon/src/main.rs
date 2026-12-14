@@ -4,6 +4,8 @@ mod api;
 mod config;
 mod events;
 mod httpclient;
+mod mcp;
+mod mcp_auth;
 mod state;
 mod webhook;
 mod webui;
@@ -46,6 +48,16 @@ async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&cfg.data_dir)?;
     let token = cfg.resolve_token()?;
     let state = Arc::new(AppState::new(cfg.clone(), token));
+    if cfg.mcp_enabled {
+        let store = state.mcp_store();
+        log::info!(
+            "mcp endpoint enabled at POST /mcp (agent tokens: {}, oauth authorize: {}/oauth/authorize)",
+            store.agents_path().display(),
+            cfg.mcp_base_url
+                .clone()
+                .unwrap_or_else(|| "http://<listen host>:9510".into())
+        );
+    }
     webhook::init(state.clone());
 
     if let Err(e) = start_bot(state.clone(), false).await {

@@ -19,6 +19,12 @@ whatsappbridge_message_retention="{{ retention }}"
 whatsappbridge_webhook_url="{{ OPNsense.WhatsappBridge.general.webhook_url|default('')|trim }}"
 whatsappbridge_webhook_secret="{{ OPNsense.WhatsappBridge.general.webhook_secret|default('')|trim }}"
 whatsappbridge_allowed_cidr="{{ OPNsense.WhatsappBridge.general.allowed_cidr|default('')|trim }}"
+{% if OPNsense.WhatsappBridge.general.mcp_enabled|default('0') == '1' %}
+whatsappbridge_mcp_enabled="1"
+{% else %}
+whatsappbridge_mcp_enabled="0"
+{% endif %}
+whatsappbridge_mcp_base_url="{{ OPNsense.WhatsappBridge.general.mcp_base_url|default('')|trim }}"
 {% else %}
 whatsappbridge_enable="NO"
 {% endif %}

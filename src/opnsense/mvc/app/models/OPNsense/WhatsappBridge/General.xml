@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/WhatsappBridge/general</mount>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <description>WhatsApp Bridge daemon settings</description>
     <items>
         <enabled type="BooleanField">
@@ -44,6 +44,15 @@
             <Mask>/^[0-9a-fA-F.:,\/ ]{0,512}$/</Mask>
             <ValidationMessage>Allowed CIDRs must be a comma-separated list of networks (e.g. 192.168.1.0/24).</ValidationMessage>
         </allowed_cidr>
+        <mcp_enabled type="BooleanField">
+            <Default>0</Default>
+            <Required>Y</Required>
+        </mcp_enabled>
+        <mcp_base_url type="TextField">
+            <Required>N</Required>
+            <Mask>/^(https?:\/\/)?[A-Za-z0-9.\-:\/]{0,255}$/</Mask>
+            <ValidationMessage>MCP base URL must be a valid http(s) URL without a path.</ValidationMessage>
+        </mcp_base_url>
         <skip_history_sync type="BooleanField">
             <Default>1</Default>
             <Required>Y</Required>

@@ -117,6 +117,50 @@ curl -N -H "Authorization: Bearer $TOKEN" $BASE/api/v1/events
 
 Signature header: `X-WAB-Signature: sha256=<hex hmac-sha256(secret, body)>`. The secret is the configured **Webhook Secret**, falling back to the API token.
 
+## MCP endpoint (AI agents)
+
+The daemon embeds an [MCP](https://modelcontextprotocol.io) server so downstream AI agents (Claude Code, Cursor, …) can control WhatsApp. It is **off by default** and uses credentials that are fully separate from the API token above.
+
+Enable it in *Services → WhatsApp Bridge → Enable MCP Endpoint* (or `WHATSAPP_MCP_ENABLED=1`), then reload. Optional **MCP Base URL** pins the OAuth discovery URLs when accessed behind a proxy or a stable hostname (e.g. `http://fw.lan:9510`).
+
+### Authentication
+
+Two credential kinds, both stored under the data dir and reloadable without a restart:
+
+* **Static agent tokens** — `<data_dir>/mcp-agents.json`, managed from the web UI or:
+  ```sh
+  # create an agent; the token is shown once
+  configctl whatsappbridge mcpagentadd claude-home 'read send'
+  # list / revoke
+  configctl whatsappbridge mcpagents
+  configctl whatsappbridge mcpagentrevoke claude-home
+  ```
+  Agents authenticate with `Authorization: Bearer wabag_…`.
+* **OAuth 2.1 per the MCP spec** — the daemon is its own authorization server: RFC 9728 protected-resource metadata, RFC 8414 server metadata, RFC 7591 dynamic client registration, authorization-code + PKCE (S256 only), refresh-token rotation, and RFC 8707 resource binding. Spec-compliant clients discover everything from the `401` challenge on `POST /mcp`. Registration is open by design, but **tokens are only issued after a human approves the queued request** in the web UI (or `configctl whatsappbridge mcppending` / `mcpapprove <id> [scopes]` / `mcpdeny <id>`).
+
+### Scopes and tools
+
+Every credential carries a scope set that gates the visible tools. `admin` is never granted by default:
+
+| Scope | Tools |
+| --- | --- |
+| `read` | `whatsapp_status`, `whatsapp_list_groups`, `whatsapp_get_messages` |
+| `send` | `whatsapp_send_text`, `whatsapp_send_media`, `whatsapp_send_reaction`, `whatsapp_mark_chat_read`, `whatsapp_set_typing` |
+| `admin` | `whatsapp_pair_start`, `whatsapp_pair_cancel`, `whatsapp_pair_restart`, `whatsapp_logout`, `whatsapp_revoke_message` |
+
+MCP admin endpoints (master API token): `GET/POST /api/v1/mcp/agents`, `POST /api/v1/mcp/agents/revoke`, `GET /api/v1/mcp/clients`, `POST /api/v1/mcp/clients/revoke`, `GET /api/v1/mcp/pending`, `POST /api/v1/mcp/approve` (`{"request_id": "…", "decision": "approve"\|"deny", "scopes": […]?}`).
+
+### Claude Code example
+
+```sh
+claude mcp add --transport http whatsappbridge http://192.168.30.1:9510/mcp
+```
+
+The client gets a `401` challenge, opens the OAuth flow, and the request appears in the daemon web UI for approval. Prefer scripting? Create a static agent token and configure the client's `Authorization` header instead.
+
+> Note: the API is plain HTTP on your LAN. The MCP endpoint honors the same CIDR allow-list as the REST API (`Allowed CIDRs` setting); keep agent credentials inside trusted networks.
+
+
 ## Settings
 
 | Setting | Default | Notes |
