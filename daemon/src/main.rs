@@ -73,16 +73,39 @@ async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     log::info!("http api listening on {}", cfg.listen);
 
+    // Shutdown signalling: a watch channel latches the request so neither the
+    // signal task nor the two waiters below can miss the notification.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            shutdown_signal(st).await;
+            let _ = shutdown_tx.send(true);
+        });
+    }
+    let wait_for_shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(state.clone()));
+    .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
 
-    // Open SSE connections never drain; bound the graceful window.
+    // Run for the lifetime of the daemon. Only after a shutdown request does
+    // the drain get bounded: open SSE connections never finish on their own.
+    let drain_rx = shutdown_rx.clone();
     tokio::select! {
         _ = server => {},
-        _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+        _ = async {
+            wait_for_shutdown(drain_rx).await;
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        } => {
             log::info!("graceful window elapsed; exiting for open SSE clients");
         }
     }

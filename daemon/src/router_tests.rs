@@ -116,7 +116,7 @@ async fn mcp_disabled_routes_are_absent() {
 async fn mcp_requires_bearer_and_challenges() {
     let dir = temp_dir("noauth");
     let (app, _state) = build_app(&test_config(&dir, true));
-    let mut resp = send(&app, request(Method::POST, "/mcp", None, None)).await;
+    let resp = send(&app, request(Method::POST, "/mcp", None, None)).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let challenge = resp
         .headers()
