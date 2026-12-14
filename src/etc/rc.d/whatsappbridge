@@ -29,6 +29,7 @@ pidfile=/var/run/whatsappbridge.pid
 procname=/usr/local/bin/whatsappbridge-daemon
 
 start_cmd=whatsappbridge_start
+stop_cmd=whatsappbridge_stop
 stop_postcmd=whatsappbridge_stop_postcmd
 
 whatsappbridge_precmd()
@@ -68,6 +69,31 @@ whatsappbridge_start()
     # session store / message log / token files get no world bits
     umask 077
     /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
+}
+
+# daemon(8) -r respawns the child whenever it exits, so `kill $(cat pidfile)`
+# alone never stops the service (the supervisor just starts a new child).
+# Signal the supervisor first — it stops respawning — then the child.
+whatsappbridge_stop()
+{
+    child=""
+    if [ -f "${pidfile}" ]; then
+        child=$(cat "${pidfile}" 2>/dev/null || true)
+    fi
+    if [ -z "${child}" ] || ! kill -0 "${child}" 2>/dev/null; then
+        # pidfile stale/absent: fall back to locating the daemon pair.
+        child=$(pgrep -f "${procname}" 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -z "${child}" ]; then
+        echo "whatsappbridge not running?"
+        return 0
+    fi
+    sup=$(ps -o ppid= -p "${child}" 2>/dev/null | tr -d ' \t')
+    case "$(ps -o command= -p "${sup}" 2>/dev/null)" in
+        */daemon*whatsappbridge*) kill "${sup}" 2>/dev/null || true ;;
+    esac
+    kill "${child}" 2>/dev/null || true
+    wait_for_pids "${child}"
 }
 
 whatsappbridge_stop_postcmd()
