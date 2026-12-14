@@ -1,0 +1,166 @@
+#!/bin/sh
+# Control script for the OPNsense os-whatsapp-bridge plugin.
+# Bridges configd actions to the whatsappbridge-daemon REST API.
+set -eu
+
+ACTION="${1:-status}"
+RC="/usr/local/etc/rc.d/whatsappbridge"
+BIN="/usr/local/bin/whatsappbridge-daemon"
+
+read_cfg() {
+    # $1 = element path under general, $2 = default
+    python3 - "$1" "$2" <<'PY'
+import sys, xml.etree.ElementTree as ET
+key, default = sys.argv[1], sys.argv[2]
+try:
+    root = ET.parse("/conf/config.xml").getroot()
+    el = root.find(f"./OPNsense/WhatsappBridge/general/{key}")
+    print((el.text or "").strip() if el is not None and el.text is not None else default)
+except Exception:
+    print(default)
+PY
+}
+
+svc_cmd() {
+    [ -x "$RC" ] || return 1
+    "$RC" "$1" </dev/null >/dev/null 2>&1 || return $?
+}
+
+api() {
+    # $1 = method, $2 = path; optional body built by api_body() from env
+    METHOD="$1" PATH_="$2" \
+    DATA_DIR="$(read_cfg data_dir /var/db/whatsapp-bridge)" \
+    PORT="$(read_cfg listen_port 9510)" \
+    BODY="${API_BODY:-}" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+
+data_dir = os.environ.get("DATA_DIR", "/var/db/whatsapp-bridge")
+port = os.environ.get("PORT", "9510")
+method = os.environ.get("METHOD", "GET")
+path = os.environ.get("PATH_", "/api/v1/status")
+body = os.environ.get("BODY", "")
+
+token = ""
+try:
+    with open(os.path.join(data_dir, "api-token")) as fh:
+        token = fh.read().strip()
+except Exception:
+    pass
+
+req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+req.add_header("Authorization", f"Bearer {token}")
+data = None
+if body:
+    data = body.encode()
+    req.add_header("Content-Type", "application/json")
+try:
+    with urllib.request.urlopen(req, data=data, timeout=60) as resp:
+        print(resp.read().decode() or "{}")
+except urllib.error.HTTPError as e:
+    try:
+        print(e.read().decode() or "{}")
+    except Exception:
+        print(json.dumps({"ok": False, "error": f"HTTP {e.code}"}))
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+PY
+}
+
+json_kv() {
+    # stdin-free: $1 = key, $2 = value -> "key":"value"
+    VALUE_ENV="$2" KEY_ENV="$1" python3 - <<'PY'
+import json, os
+print(json.dumps({os.environ["KEY_ENV"]: os.environ["VALUE_ENV"]})[1:-1])
+PY
+}
+
+reconfigure() {
+    if [ -x /usr/local/sbin/configctl ]; then
+        /usr/local/sbin/configctl template reload OPNsense/WhatsappBridge >/dev/null 2>&1 || true
+    fi
+    ENABLED="$(read_cfg enabled 0)"
+    if [ "$ENABLED" = "1" ]; then
+        svc_cmd restart || svc_cmd start || true
+    else
+        svc_cmd stop || true
+    fi
+    echo '{"ok":true,"action":"reconfigure"}'
+}
+
+case "$ACTION" in
+    reconfigure) reconfigure ;;
+    start)       svc_cmd start; echo '{"ok":true,"action":"start"}' ;;
+    stop)        svc_cmd stop; echo '{"ok":true,"action":"stop"}' ;;
+    restart)     svc_cmd restart; echo '{"ok":true,"action":"restart"}' ;;
+    status)
+        INSTALLED="false"; RUNNING="false"; PID=""
+        [ -x "$BIN" ] && INSTALLED="true"
+        if [ -f /var/run/whatsappbridge.pid ]; then
+            PID="$(cat /var/run/whatsappbridge.pid 2>/dev/null || true)"
+            if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+                RUNNING="true"
+            fi
+        fi
+        DAEMON="$(api GET /api/v1/status)"
+        INSTALLED="$INSTALLED" RUNNING="$RUNNING" PID="$PID" \
+        PORT="$(read_cfg listen_port 9510)" DAEMON="$DAEMON" python3 - <<'PY'
+import json, os
+try:
+    daemon = json.loads(os.environ.get("DAEMON", "{}"))
+except Exception:
+    daemon = {}
+out = {
+    "ok": True,
+    "installed": os.environ.get("INSTALLED") == "true",
+    "service_running": os.environ.get("RUNNING") == "true",
+    "pid": os.environ.get("PID", ""),
+    "listen_port": os.environ.get("PORT", "9510"),
+}
+for key in ("connected", "logged_in", "session", "device_name", "uptime_secs", "restarts",
+            "webhook_enabled", "history_sync", "stored_messages", "version", "pairing", "phone"):
+    if key in daemon:
+        out[key] = daemon[key]
+sess = daemon.get("session", {})
+if sess.get("logged_in"):
+    out["status"] = "running"
+elif daemon.get("pairing", {}).get("qr_active") or daemon.get("pairing", {}).get("code_active"):
+    out["status"] = "pairing"
+elif os.environ.get("RUNNING") == "true":
+    out["status"] = "running"
+else:
+    out["status"] = "stopped"
+print(json.dumps(out))
+PY
+        ;;
+    token)
+        DATA_DIR="$(read_cfg data_dir /var/db/whatsapp-bridge)" python3 - <<'PY'
+import json, os
+path = os.path.join(os.environ.get("DATA_DIR", "/var/db/whatsapp-bridge"), "api-token")
+try:
+    with open(path) as fh:
+        token = fh.read().strip()
+    print(json.dumps({"ok": True, "token": token}))
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+PY
+        ;;
+    paircode)
+        PHONE="${2:-}"
+        API_BODY="$(PHONE="$PHONE" python3 -c 'import json,os; print(json.dumps({"phone": os.environ["PHONE"]}))')" \
+            api POST /api/v1/pair/code
+        ;;
+    paircancel)  api POST /api/v1/pair/cancel ;;
+    pairrestart) api POST /api/v1/pair/restart ;;
+    qr)           api GET /api/v1/qr ;;
+    logout)       api POST /api/v1/logout ;;
+    sendtext)
+        TO="${2:-}"; TEXT="${3:-}"
+        API_BODY="$(TO="$TO" TEXT="$TEXT" python3 -c 'import json,os; print(json.dumps({"to": os.environ["TO"], "text": os.environ["TEXT"]}))')" \
+            api POST /api/v1/send/text
+        ;;
+    webhooktest) api POST /api/v1/webhook/test ;;
+    *)
+        echo "{\"ok\":false,\"error\":\"unknown action: ${ACTION}\"}"
+        exit 1
+        ;;
+esac

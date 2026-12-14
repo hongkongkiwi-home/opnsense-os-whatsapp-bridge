@@ -1,0 +1,21 @@
+<metadata>
+    <whatsappbridge>
+        <filename>WhatsappBridge.js</filename>
+        <link>/ui/whatsappbridge/index</link>
+        <endpoints>
+            <endpoint>/api/whatsappbridge/service/status</endpoint>
+        </endpoints>
+        <translations>
+            <title>WhatsApp Bridge</title>
+            <connected>Connected</connected>
+            <reconnecting>Reconnecting</reconnecting>
+            <waiting_pair>Waiting to pair</waiting_pair>
+            <not_paired>Not paired</not_paired>
+            <not_installed>Not installed</not_installed>
+            <unavailable>Unavailable</unavailable>
+            <phone>Phone</phone>
+            <uptime>Uptime</uptime>
+            <messages>Messages</messages>
+        </translations>
+    </whatsappbridge>
+</metadata>

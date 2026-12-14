@@ -1,0 +1,52 @@
+#!/usr/bin/env sh
+# Deploy os-whatsapp-bridge plugin files + daemon binary to an OPNsense host over SSH.
+# Usage: ./scripts/deploy.sh [root@192.168.30.1]
+set -eu
+
+HOST="${1:-root@192.168.30.1}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+DAEMON_BIN="$REPO_ROOT/dist/whatsappbridge-daemon-freebsd-amd64"
+if [ ! -f "$DAEMON_BIN" ]; then
+    echo "==> Daemon binary missing, building it first..."
+    sh "$SCRIPT_DIR/build-freebsd.sh"
+fi
+
+CTL_DIR="$(mktemp -d /tmp/wab-deploy.XXXXXX)"
+CTL_SOCK="$CTL_DIR/ssh.sock"
+SSH_OPTS="-o ControlMaster=auto -o ControlPath=$CTL_SOCK -o ControlPersist=60"
+trap 'ssh -o ControlPath="$CTL_SOCK" -O exit "$HOST" >/dev/null 2>&1 || true; rm -rf "$CTL_DIR"' EXIT
+
+echo "==> Syncing plugin files to $HOST:/usr/local/ ..."
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel -C "$REPO_ROOT/src" -cf - etc opnsense | \
+    ssh $SSH_OPTS "$HOST" "tar --no-same-owner --no-same-permissions -C /usr/local -xf -"
+
+echo "==> Uploading daemon binary..."
+cat "$DAEMON_BIN" | ssh $SSH_OPTS "$HOST" "cat > /usr/local/bin/whatsappbridge-daemon"
+
+echo "==> Setting permissions and registering plugin..."
+ssh $SSH_OPTS "$HOST" /bin/sh <<'EOF'
+chmod 0755 \
+    /usr/local/etc/rc.d/whatsappbridge \
+    /usr/local/etc/rc.syshook.d/start/91-whatsappbridge \
+    /usr/local/bin/whatsappbridge-daemon \
+    /usr/local/opnsense/scripts/OPNsense/WhatsappBridge/*
+if [ -f /usr/local/etc/rc.d/configd ]; then
+    /usr/local/etc/rc.d/configd restart
+fi
+if [ -f /usr/local/opnsense/mvc/script/run_migrations.php ]; then
+    /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/WhatsappBridge
+fi
+if [ -x /usr/local/sbin/configctl ]; then
+    /usr/local/sbin/configctl template reload OPNsense/WhatsappBridge >/dev/null 2>&1 || true
+    /usr/local/sbin/configctl template reload OPNsense/Syslog >/dev/null 2>&1 || true
+    /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true
+fi
+if [ -f /usr/local/etc/rc.configure_plugins ]; then
+    /usr/local/etc/rc.configure_plugins POST_INSTALL
+fi
+/usr/local/etc/rc.syshook.d/start/91-whatsappbridge >/dev/null 2>&1 || true
+EOF
+
+echo "==> Done! Open OPNsense GUI -> Services -> WhatsApp Bridge"

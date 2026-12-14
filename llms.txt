@@ -1,0 +1,27 @@
+os-whatsapp-bridge — OPNsense plugin hosting an always-on WhatsApp bridge daemon with a REST/SSE API.
+
+# What it is
+- Single Rust daemon (whatsappbridge-daemon) built on whatsapp-rust 0.8 (oxidezap/whatsapp-rust): WhatsApp multi-device companion link (QR + pairing code), managed by rc.d/daemon(8) on OPNsense.
+- HTTP API (axum) on 0.0.0.0:9510 (configurable): status, config, pairing QR (SVG), pair code request/cancel/restart, logout/unlink, send text, send media (url or base64; image/video/audio/document/sticker), recent messages (bounded ring buffer), SSE event stream, webhook test.
+- Webhooks: every event POSTed as JSON to the configured URL with X-WAB-Signature: sha256=HMAC(secret, body). Secret defaults to the API token.
+- Security: Bearer token stored 0600 at /var/db/whatsapp-bridge/api-token (auto-generated on first start), optional WHATSAPP_ALLOWED_CIDR in-process allow-list, constant-time token compare.
+- OPNsense UI (OPNsense\WhatsappBridge): Overview tab (status, pairing, token reveal, test send), Settings (model General: enabled, listen_address, listen_port, data_dir, device_name, webhook_url, webhook_secret, allowed_cidr, skip_history_sync, message_retention, log_level), Logs tab; dashboard widget + metadata; ACL page-services-whatsappbridge; menu Services → WhatsApp Bridge.
+- Config flow: config.xml → Volt template renders /etc/rc.conf.d/whatsappbridge (WHATSAPP_* env vars) → rc.d/whatsappbridge runs /usr/local/bin/whatsappbridge-daemon under daemon(8) (-S -T whatsappbridge, pidfile /var/run/whatsappbridge.pid). Syslog filter f_local_whatsappbridge on program "whatsappbridge".
+- Bridge between UI and daemon: configd actions (actions_whatsappbridge.conf) → scripts/OPNsense/WhatsappBridge/whatsappbridge_ctl.sh (python3; reads /conf/config.xml, calls http://127.0.0.1:<port>/api/v1/... with the token).
+
+# Key daemon facts
+- Env vars: WHATSAPP_LISTEN, WHATSAPP_DATA_DIR, WHATSAPP_TOKEN (optional; else data_dir/api-token), WHATSAPP_WEBHOOK_URL, WHATSAPP_WEBHOOK_SECRET, WHATSAPP_LOG_LEVEL, WHATSAPP_DEVICE_NAME, WHATSAPP_SKIP_HISTORY_SYNC (default 1), WHATSAPP_MESSAGE_RETENTION (default 500), WHATSAPP_ALLOWED_CIDR.
+- Endpoints: GET /healthz (no auth), GET / (web UI, no auth), GET /api/v1/status|config|qr|messages|events, POST /api/v1/pair/code|pair/cancel|pair/restart|logout|send/text|send/media|webhook/test. Auth via Authorization: Bearer, X-Api-Token, or ?token=.
+- Session store: sqlite at <data_dir>/whatsapp.db (whatsapp-rust SqliteStore). Logout wipes it and rebuilds a fresh pairing session.
+- Event mapping: PairingQrCode/PairingCode/PairSuccess/PairError/PairingCodeError/PairingQrCodesExhausted/Connected/Disconnected/LoggedOut/Messages (InboundMessage: message+info; kind extraction text/image/video/voice/audio/document/sticker).
+
+# Layout
+- daemon/ (Rust crate; MSRV stable Rust per Cargo.toml rust-version; cargo +stable test)
+- src/ (OPNsense plugin tree: etc/ rc.d + syshook + plugins.inc.d; opnsense/ mvc + scripts + service templates + version + widget)
+- scripts/ (build-freebsd.sh cross-compile with rust-lld + FreeBSD sysroot + clang for C deps; build-pkg.sh pkg create; deploy.sh ssh sync; install.sh; uninstall.sh)
+- tests/php_unit_test.php (XML integrity, form/model consistency, configd wiring, widget metadata, version match)
+- .github/workflows/release.yml (php + shell + xml tests, cargo test, native FreeBSD VM pkg build, GitHub release on tags)
+
+# House style
+- Mirrors sibling repos opnsense-os-rustdesk-server and opnsense-os-stealth-tunnels (same Makefile/pkg-descr/scripts/tests layout, BSD-2-Clause, PLUGIN_TIER 3, maintainer andy@starship.nexus).
+- Version bump = Makefile PLUGIN_VERSION + daemon/Cargo.toml version + src/opnsense/version/whatsapp-bridge (test asserts Makefile == version file).

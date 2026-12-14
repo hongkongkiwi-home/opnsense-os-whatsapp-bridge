@@ -1,0 +1,27 @@
+# Build & packaging (FreeBSD / OPNsense)
+/dist/
+/.freebsd-sysroot/
+/work/
+/stage/
+*.pkg
+*.txz
+*.tbz
+*.tar.zst
+*.sha256
+
+# Rust (keep Cargo.lock tracked for reproducible binaries)
+/daemon/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+
+# macOS
+.DS_Store

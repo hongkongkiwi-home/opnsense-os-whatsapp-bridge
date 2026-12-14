@@ -1,0 +1,166 @@
+# os-whatsapp-bridge
+
+Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API.
+
+The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (the actively maintained pure-Rust WhatsApp multi-device library, MIT), managed through the OPNsense UI with configd service controls, syslog integration and a dashboard widget.
+
+> ⚠️ **Unofficial client.** Linking a companion device to WhatsApp with this bridge is the same mechanism WhatsApp Web uses, but it is not an official Meta product and automated use may violate Meta's Terms of Service. Use a spare number if you are not comfortable with the risk of account restrictions.
+
+## Features
+
+- **Always running** — rc.d service with `daemon(8)` supervision, autostart on boot, configd start/stop/restart
+- **Pairing from the UI** — scan a QR (rendered inline) or request an 8-character pairing code; unlink with one click
+- **REST API** — send text and media (image / video / audio / document / sticker by URL or base64), read status, list recent messages
+- **SSE event stream** — live `message`, `connected`, `disconnected`, `pairing` events
+- **Webhooks** — every event POSTed as JSON to your URL, HMAC-SHA256 signed (`X-WAB-Signature: sha256=…`)
+- **Security** — API token (auto-generated, stored 0600 in the data dir), optional CIDR allow-list, in-memory message retention cap
+- **UI** — status/pairing/test-send/token pages, Settings form, log viewer, dashboard widget
+
+## Install
+
+### From a release package (recommended)
+
+```sh
+# on the OPNsense firewall, as root
+fetch -o - https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest/download/os-whatsapp-bridge-1.0.0.pkg | pkg add -f -
+```
+
+Or the 1-line installer (source + prebuilt amd64 daemon):
+
+```sh
+fetch -o - https://raw.githubusercontent.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/main/scripts/install.sh | sh
+```
+
+### From your dev machine
+
+```sh
+git clone https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge
+cd opnsense-os-whatsapp-bridge
+./scripts/deploy.sh root@192.168.30.1     # builds the FreeBSD daemon, syncs everything, reloads OPNsense
+```
+
+### From source on the firewall
+
+```sh
+pkg install rust git
+git clone https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge
+cd opnsense-os-whatsapp-bridge/daemon && cargo build --release
+install -m 755 target/release/whatsappbridge-daemon /usr/local/bin/
+sh ../scripts/install.sh
+```
+
+## Getting started
+
+1. **Services → WhatsApp Bridge → Settings**: enable the service, adjust listen address/port (default `0.0.0.0:9510`), save & apply.
+2. **Overview → Pair a device**: click **Generate QR** and scan it with WhatsApp (Settings → Linked devices → Link a device), or request a **pairing code** for your phone number.
+3. **Overview → API access**: reveal the token, then call the API.
+
+## REST API
+
+Base URL: `http://<router-ip>:9510` — all `/api/v1/*` endpoints need `Authorization: Bearer <token>` (or `?token=` for SSE clients).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/healthz` | Liveness probe (no auth) |
+| GET | `/` | Self-contained web UI (no auth; asks for the token in-browser) |
+| GET | `/api/v1/status` | Session + connection + pairing state |
+| GET | `/api/v1/config` | Effective runtime config (no secrets) |
+| GET | `/api/v1/qr` | Current pairing QR as inline SVG (`409` when idle) |
+| POST | `/api/v1/pair/code` | `{"phone": "+64211234567"}` → 8-char pairing code |
+| POST | `/api/v1/pair/cancel` | Cancel an outstanding pairing attempt |
+| POST | `/api/v1/pair/restart` | Fresh pairing session (new QR) |
+| POST | `/api/v1/logout` | Unlink the device and wipe the local session |
+| POST | `/api/v1/send/text` | `{"to": "+64…", "text": "hi"}` |
+| POST | `/api/v1/send/media` | `{"to": "…", "type": "image\|video\|audio\|document\|sticker", "url": "https://…", "b64": "…", "caption": "…", "filename": "…", "mime": "…"}` (URL or base64, max 64 MiB) |
+| GET | `/api/v1/messages?chat=<jid>&limit=50` | Recent received messages (ring buffer, capped by retention) |
+| GET | `/api/v1/events` | Server-sent events: `message`, `connected`, `disconnected`, `pairing_qr`, `pairing_code`, `pair_success`, `logged_out`, … |
+| POST | `/api/v1/webhook/test` | Dispatch a test event to the configured webhook |
+
+`to` accepts a bare international number (`+64211234567` → `…@s.whatsapp.net`) or a full JID (`123456789@g.us` for groups).
+
+### Examples
+
+```sh
+TOKEN=$(cat /var/db/whatsapp-bridge/api-token)
+BASE=http://192.168.30.1:9510
+
+# status
+curl -s -H "Authorization: Bearer $TOKEN" $BASE/api/v1/status | jq
+
+# send a text
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"to":"+64211234567","text":"Hello from the router"}' \
+     $BASE/api/v1/send/text
+
+# send an image by URL
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"to":"+64211234567","type":"image","url":"https://example.com/cat.jpg","caption":"meow"}' \
+     $BASE/api/v1/send/media
+
+# live event stream
+curl -N -H "Authorization: Bearer $TOKEN" $BASE/api/v1/events
+```
+
+### Webhook payload
+
+```json
+{
+  "event": "message",
+  "data": {
+    "ts": 1765700000, "chat": "64211234567@s.whatsapp.net", "sender": "64211234567@s.whatsapp.net",
+    "from_me": false, "msg_id": "3EB0…", "type": "text", "text": "ping", "mime": null
+  }
+}
+```
+
+Signature header: `X-WAB-Signature: sha256=<hex hmac-sha256(secret, body)>`. The secret is the configured **Webhook Secret**, falling back to the API token.
+
+## Settings
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| Enable | off | Master switch (rc.d + boot autostart) |
+| Listen address / port | `0.0.0.0:9510` | API bind; restrict via CIDRs below |
+| Data directory | `/var/db/whatsapp-bridge` | Session store (`whatsapp.db`) + `api-token` |
+| Device name | `OPNsense Bridge` | Shown in WhatsApp → Linked devices |
+| Webhook URL / secret | empty | Signed event delivery |
+| Allowed CIDRs | empty | Comma-separated API allow-list (e.g. `192.168.1.0/24`) |
+| Skip history sync | on | Don't backfill chat history after pairing (lighter) |
+| Message retention | `500` | Received-message ring buffer size |
+| Log level | `info` | error / warn / info / debug |
+
+## Development
+
+```sh
+# PHP syntax & unit tests
+find src tests -name '*.php' -print0 | xargs -0 -n1 php -l
+php tests/php_unit_test.php
+
+# Daemon unit tests (stable Rust)
+cd daemon && cargo test
+
+# Cross-compile the FreeBSD daemon from macOS/Linux (needs rustup + clang)
+sh scripts/build-freebsd.sh
+
+# Deploy plugin + daemon to OPNsense over SSH
+./scripts/deploy.sh root@192.168.30.1
+
+# Stage / build the FreeBSD .pkg (pkg create runs on FreeBSD)
+sh scripts/build-pkg.sh
+```
+
+See [AGENTS.md](AGENTS.md) for the architecture map and repo invariants.
+
+## Architecture
+
+```
+daemon/           Rust daemon: whatsapp-rust session + axum REST/SSE API + webhooks + embedded UI
+src/etc/          rc.d service, plugins.inc.d registration, boot syshook
+src/opnsense/     MVC UI (models/controllers/views), configd actions, templates, widget, syslog config
+scripts/          build-freebsd.sh, build-pkg.sh, deploy.sh, install.sh, uninstall.sh
+.github/          CI: PHP/XML/shell tests + cargo test + native FreeBSD pkg build & release
+```
+
+## License
+
+BSD-2-Clause. WhatsApp and the whatsapp-rust library are unaffected third parties; this plugin is not affiliated with Meta.

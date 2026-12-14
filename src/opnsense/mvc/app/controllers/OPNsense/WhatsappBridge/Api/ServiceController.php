@@ -1,0 +1,140 @@
+<?php
+
+namespace OPNsense\WhatsappBridge\Api;
+
+use OPNsense\Base\ApiControllerBase;
+use OPNsense\Core\Backend;
+
+class ServiceController extends ApiControllerBase
+{
+    private function runJsonAction(string $action, array $params = []): array
+    {
+        $backend = new Backend();
+        $raw = trim((string)$backend->configdpRun('whatsappbridge ' . $action, $params));
+        $decoded = json_decode($raw, true);
+        return is_array($decoded) ? $decoded : ['ok' => false, 'raw' => $raw];
+    }
+
+    public function reconfigureAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('reconfigure');
+    }
+
+    public function startAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('start');
+    }
+
+    public function stopAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('stop');
+    }
+
+    public function restartAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('restart');
+    }
+
+    public function statusAction(): array
+    {
+        $res = $this->runJsonAction('status');
+        if (!isset($res['status'])) {
+            $running = !empty($res['daemon_running']);
+            $res['status'] = $running ? 'running' : 'stopped';
+        }
+        return $res;
+    }
+
+    public function tokenAction(): array
+    {
+        return $this->runJsonAction('token');
+    }
+
+    public function pairCodeAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $phone = (string)$this->request->getPost('phone', 'string', '');
+        $digits = preg_replace('/[^0-9]/', '', $phone);
+        if (strlen((string)$digits) < 6) {
+            return ['ok' => false, 'error' => 'phone must be an international number'];
+        }
+        return $this->runJsonAction('paircode', [$digits]);
+    }
+
+    public function pairCancelAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('paircancel');
+    }
+
+    public function pairRestartAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('pairrestart');
+    }
+
+    public function qrAction(): array
+    {
+        return $this->runJsonAction('qr');
+    }
+
+    public function logoutAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('logout');
+    }
+
+    public function sendTextAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $to = (string)$this->request->getPost('to', 'string', '');
+        $text = (string)$this->request->getPost('text', 'string', '');
+        if ($to === '' || $text === '') {
+            return ['ok' => false, 'error' => 'to and text are required'];
+        }
+        return $this->runJsonAction('sendtext', [$to, $text]);
+    }
+
+    public function webhookTestAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        return $this->runJsonAction('webhooktest');
+    }
+
+    public function logsAction(): array
+    {
+        $lines = (int)$this->request->get('lines', 'int', 150);
+        if ($lines < 10) {
+            $lines = 10;
+        } elseif ($lines > 500) {
+            $lines = 500;
+        }
+        $backend = new Backend();
+        $raw = (string)$backend->configdpRun('whatsappbridge logs', [(string)$lines]);
+        return ['ok' => true, 'lines' => $raw];
+    }
+}

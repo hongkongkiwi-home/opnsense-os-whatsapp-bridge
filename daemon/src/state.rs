@@ -1,0 +1,266 @@
+//! Shared runtime state: connection snapshot, pairing progress, message ring log.
+
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use whatsapp_rust::bot::BotHandle;
+
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredMessage {
+    pub ts: u64,
+    pub chat: String,
+    pub sender: String,
+    #[serde(rename = "from_me")]
+    pub from_me: bool,
+    pub msg_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+    pub mime: Option<String>,
+}
+
+#[derive(Default)]
+struct Pairing {
+    qr_code: Option<String>,
+    qr_expires: Option<Instant>,
+    pair_code: Option<String>,
+    pair_code_expires: Option<Instant>,
+    last_error: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    connected: bool,
+    phone: Option<String>,
+    pairing: Pairing,
+    messages: VecDeque<StoredMessage>,
+    restarts: u64,
+}
+
+pub struct AppState {
+    pub cfg: crate::config::Config,
+    pub token: String,
+    pub http: reqwest::Client,
+    /// Running bot instance; replaced on pair/restart and logout.
+    pub bot_handle: tokio::sync::Mutex<Option<BotHandle>>,
+    /// Serializes session rebuilds.
+    pub restart_lock: tokio::sync::Mutex<()>,
+    started: Instant,
+    inner: Mutex<Inner>,
+    events: tokio::sync::broadcast::Sender<serde_json::Value>,
+}
+
+impl AppState {
+    pub fn new(cfg: crate::config::Config, token: String) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(512);
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            cfg,
+            token,
+            http,
+            bot_handle: tokio::sync::Mutex::new(None),
+            restart_lock: tokio::sync::Mutex::new(()),
+            started: Instant::now(),
+            inner: Mutex::new(Inner::default()),
+            events,
+        }
+    }
+
+    pub fn broadcast(&self, value: serde_json::Value) {
+        let _ = self.events.send(value);
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+        self.events.subscribe()
+    }
+
+    pub fn store_message(&self, msg: StoredMessage) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.messages.push_back(msg);
+        while inner.messages.len() > self.cfg.message_retention {
+            inner.messages.pop_front();
+        }
+    }
+
+    pub fn recent_messages(&self, chat: Option<&str>, limit: usize) -> Vec<StoredMessage> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| chat.is_none_or(|c| m.chat == c))
+            .take(limit.clamp(1, 1000))
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_connected(&self, connected: bool) {
+        self.inner.lock().unwrap().connected = connected;
+    }
+
+    pub fn set_logged_in(&self, _logged_in: bool) {
+        // Logged-in state is read live from the client; pairing state resets.
+        let mut inner = self.inner.lock().unwrap();
+        inner.pairing.qr_code = None;
+        inner.pairing.qr_expires = None;
+        inner.pairing.pair_code = None;
+        inner.pairing.pair_code_expires = None;
+    }
+
+    pub fn set_phone(&self, phone: Option<String>) {
+        self.inner.lock().unwrap().phone = phone;
+    }
+
+    pub fn set_pair_error(&self, err: String) {
+        self.inner.lock().unwrap().pairing.last_error = Some(err);
+    }
+
+    pub fn set_qr(&self, code: String, ttl: Duration) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pairing.qr_code = Some(code);
+        inner.pairing.qr_expires = Some(Instant::now() + ttl);
+    }
+
+    pub fn set_pair_code(&self, code: String, ttl: Duration) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pairing.pair_code = Some(code);
+        inner.pairing.pair_code_expires = Some(Instant::now() + ttl);
+    }
+
+    pub fn clear_pairing(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pairing = Pairing::default();
+    }
+
+    pub fn note_restart(&self) {
+        self.inner.lock().unwrap().restarts += 1;
+    }
+
+    /// The running bot's client, if a session is active.
+    pub async fn client(&self) -> Option<std::sync::Arc<whatsapp_rust::Client>> {
+        let handle = self.bot_handle.lock().await;
+        handle.as_ref().map(|h| h.client())
+    }
+
+    /// Whether the active session is paired (logged in).
+    pub async fn is_logged_in(&self) -> bool {
+        self.client().await.map(|c| c.is_logged_in()).unwrap_or(false)
+    }
+
+    /// Live session info derived from the current client, when one is running.
+    pub fn session_info(&self) -> serde_json::Value {
+        match self.bot_handle.try_lock() {
+            Ok(handle) => match handle.as_ref() {
+                Some(handle) => {
+                    let client = handle.client();
+                    let pn = client.pn().map(|j| j.to_string());
+                    serde_json::json!({
+                        "running": true,
+                        "logged_in": client.is_logged_in(),
+                        "socket_connected": client.is_socket_connected(),
+                        "phone": pn,
+                    })
+                }
+                None => serde_json::json!({"running": false, "logged_in": false, "socket_connected": false, "phone": null}),
+            },
+            // A rebuild is in flight; report the paused state.
+            Err(_) => serde_json::json!({"running": false, "logged_in": false, "socket_connected": false, "phone": null}),
+        }
+    }
+
+    pub fn qr(&self) -> Option<(String, String, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let expires = inner.pairing.qr_expires?;
+        if expires <= now {
+            return None;
+        }
+        let code = inner.pairing.qr_code.clone()?;
+        let svg = qr_svg(&code).unwrap_or_default();
+        Some((svg, code, expires.duration_since(now).as_secs()))
+    }
+
+    pub fn pair_code(&self) -> Option<(String, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let expires = inner.pairing.pair_code_expires?;
+        if expires <= now {
+            return None;
+        }
+        Some((
+            inner.pairing.pair_code.clone()?,
+            expires.duration_since(now).as_secs(),
+        ))
+    }
+
+    pub fn status(&self) -> serde_json::Value {
+        let inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let qr_active = inner.pairing.qr_expires.map(|e| e > now).unwrap_or(false);
+        let code_active = inner
+            .pairing
+            .pair_code_expires
+            .map(|e| e > now)
+            .unwrap_or(false);
+        let pair_code = if code_active {
+            inner.pairing.pair_code.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        serde_json::json!({
+            "ok": true,
+            "version": DAEMON_VERSION,
+            "connected": inner.connected,
+            "session": self.session_info(),
+            "device_name": self.cfg.device_name,
+            "uptime_secs": self.started.elapsed().as_secs(),
+            "restarts": inner.restarts,
+            "webhook_enabled": self.cfg.webhook_url.is_some(),
+            "history_sync": !self.cfg.skip_history_sync,
+            "stored_messages": inner.messages.len(),
+            "listen": self.cfg.listen.to_string(),
+            "pairing": {
+                "qr_active": qr_active,
+                "code_active": code_active,
+                "pair_code": pair_code,
+                "last_error": inner.pairing.last_error,
+            },
+        })
+    }
+
+    pub fn config_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "listen": self.cfg.listen.to_string(),
+            "data_dir": self.cfg.data_dir.display().to_string(),
+            "device_name": self.cfg.device_name,
+            "webhook_enabled": self.cfg.webhook_url.is_some(),
+            "webhook_signed": true,
+            "history_sync": !self.cfg.skip_history_sync,
+            "message_retention": self.cfg.message_retention,
+            "allowed_cidrs": self.cfg.allowed_cidrs.iter()
+                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                .collect::<Vec<_>>(),
+            "version": DAEMON_VERSION,
+        })
+    }
+}
+
+/// Renders a QR payload as a compact inline SVG string.
+pub fn qr_svg(payload: &str) -> Option<String> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
+    Some(
+        code.render::<svg::Color>()
+            .dark_color(svg::Color("#111827"))
+            .light_color(svg::Color("#ffffff"))
+            .quiet_zone(true)
+            .build(),
+    )
+}

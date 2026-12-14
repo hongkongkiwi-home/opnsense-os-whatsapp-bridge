@@ -1,0 +1,10 @@
+OPNsense plugin that hosts an always-on WhatsApp bridge on the router.
+
+The bundled daemon (built on the maintained Rust whatsapp-rust multi-device
+library) links a phone via QR or pairing code and exposes a token-protected
+REST and SSE API for sending text and media, receiving messages through
+webhooks or the event stream, and inspecting recent traffic. Includes
+service controls, live status, dashboard widget, syslog integration, and
+optional CIDR allow-listing.
+
+WWW: https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge
