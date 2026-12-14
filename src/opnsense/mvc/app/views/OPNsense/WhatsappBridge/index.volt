@@ -100,8 +100,10 @@ $(document).ready(function () {
     // ---------- QR ----------
     function loadQr() {
         ajaxGet('/api/whatsappbridge/service/qr', {}, function (data) {
-            if (data && data.ok && data.active && data.qr_svg) {
-                var svg64 = btoa(unescape(encodeURIComponent(data.qr_svg)));
+            if (data && data.ok && data.active && (data.qr_svg_b64 || data.qr_svg)) {
+                // Prefer the server-side base64 copy: the framework
+                // HTML-escapes JSON strings, which corrupts inline SVG.
+                var svg64 = data.qr_svg_b64 || btoa(unescape(encodeURIComponent(data.qr_svg)));
                 $('#wab-qr-box').html('<img src="data:image/svg+xml;base64,' + svg64 + '" style="width:230px;height:230px;display:block;">');
                 $('#wab-qr-exp').text('expires in ' + data.expires_secs + 's');
             } else if (phase !== 'generating') {

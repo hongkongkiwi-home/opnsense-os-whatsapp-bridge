@@ -93,7 +93,14 @@ class ServiceController extends ApiControllerBase
 
     public function qrAction(): array
     {
-        return $this->runJsonAction('qr');
+        $res = $this->runJsonAction('qr');
+        // OPNsense HTML-escapes JSON responses (htmlspecialchars, ENT_NOQUOTES),
+        // which mangles inline SVG markup. Surface a base64 copy so the browser
+        // can render a clean data URI (same fix as the WeChat bridge plugin).
+        if (!empty($res['qr_svg'])) {
+            $res['qr_svg_b64'] = base64_encode((string)$res['qr_svg']);
+        }
+        return $res;
     }
 
     public function logoutAction(): array

@@ -49,6 +49,11 @@ if [ -x /usr/local/sbin/configctl ]; then
     /usr/local/sbin/configctl template reload OPNsense/Syslog >/dev/null 2>&1 || true
     /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true
 fi
+# MVC changes need the compiled-volt cache dropped and the webgui/php workers
+# restarted, or the UI page can render blank from stale state.
+rm -f /var/lib/php/cache/_usr_local_opnsense_mvc_app_views_opnsense_whatsappbridge*.php >/dev/null 2>&1 || true
+/usr/local/etc/rc.d/php_fpm restart >/dev/null 2>&1 || service php_fpm restart >/dev/null 2>&1 || true
+/usr/local/etc/rc.d/lighttpd restart >/dev/null 2>&1 || true
 if [ -f /usr/local/etc/rc.configure_plugins ]; then
     /usr/local/etc/rc.configure_plugins POST_INSTALL
 fi
