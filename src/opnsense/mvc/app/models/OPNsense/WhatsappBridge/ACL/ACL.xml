@@ -1,6 +1,6 @@
 <acl>
     <page-services-whatsappbridge>
-        <name>Services: WhatsApp Bridge</name>
+        <name>Services: Messaging Bridges: WhatsApp</name>
         <patterns>
             <pattern>ui/whatsappbridge/*</pattern>
             <pattern>api/whatsappbridge/*</pattern>

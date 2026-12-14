@@ -145,8 +145,8 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
       <input id="token" type="password" placeholder="token from /var/db/whatsapp-bridge/api-token" style="flex:1;min-width:0">
       <button id="btn-token">Unlock</button>
     </div>
-    <p class="hint" style="margin-top:10px">The token is generated on first daemon start. On the firewall:
-    <span class="mono">cat /var/db/whatsapp-bridge/api-token</span>, or reveal it in Services → WhatsApp Bridge.</p>
+    <p class="hint" style="margin-top:10px">The token is generated on first start. In OPNsense, open
+    <b>Services → Messaging Bridges → WhatsApp → API &amp; webhooks</b> and select <b>Copy token</b>.</p>
     <div class="banner err" id="token-err"></div>
   </div>
 
@@ -272,7 +272,7 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
       <p class="hint" style="margin-top:0">Agents connect to <span class="mono">/mcp</span> with their own
       scoped tokens (read / send / admin) — not the API token above. OAuth clients register via the
       MCP spec and wait here for approval. Enable the endpoint in
-      <b>Services → WhatsApp Bridge → Enable MCP Endpoint</b>.</p>
+      <b>Services → Messaging Bridges → WhatsApp → Settings → Enable MCP Endpoint</b>.</p>
 
       <div id="mcp-pending-box" style="display:none">
         <p class="hint" style="margin-bottom:6px"><b>Pending OAuth approvals</b> — approve to let the
@@ -311,7 +311,7 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
       <div class="hint" style="margin-top:0">All <span class="mono">/api/v1/…</span> endpoints need
       <span class="mono">Authorization: Bearer &lt;token&gt;</span>. The token lives in
       <span class="mono">/var/db/whatsapp-bridge/api-token</span> — you used it to open this page — and can
-      also be revealed in the OPNsense UI (Services → WhatsApp Bridge). &nbsp;
+      also be copied in OPNsense (Services → Messaging Bridges → WhatsApp → API &amp; webhooks). &nbsp;
       <button class="ghost" id="btn-curl" style="padding:4px 10px;font-size:11.5px">Copy curl examples</button></div>
       <pre class="curl hidden" id="curl"></pre>
     </div>

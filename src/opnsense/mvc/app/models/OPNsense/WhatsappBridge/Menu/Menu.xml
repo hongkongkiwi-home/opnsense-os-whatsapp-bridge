@@ -1,7 +1,7 @@
 <menu>
     <Services>
-        <WhatsappBridge VisibleName="WhatsApp Bridge" cssClass="fa fa-comments fa-fw">
-            <Index VisibleName="WhatsApp Bridge" url="/ui/whatsappbridge/index" Order="10"/>
-        </WhatsappBridge>
+        <MessagingBridges VisibleName="Messaging Bridges" cssClass="fa fa-comments fa-fw">
+            <WhatsappBridge VisibleName="WhatsApp" url="/ui/whatsappbridge/index" Order="20"/>
+        </MessagingBridges>
     </Services>
 </menu>

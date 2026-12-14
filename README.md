@@ -9,14 +9,14 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 ## Features
 
 - **Always running** — rc.d service with `daemon(8)` supervision, autostart on boot, configd start/stop/restart
-- **Pairing from the UI** — scan a QR (rendered inline) or request an 8-character pairing code; unlink with one click
+- **Pairing from the UI** — scan a QR (rendered inline) or request an 8-character pairing code, then manage the linked account from Overview
 - **REST API** — send text and media (image / video / audio / document / sticker by URL or base64), read status, list recent messages
 - **SSE event stream** — live `message`, `connected`, `disconnected`, `pairing` events
 - **Webhooks** — every event POSTed as JSON to your URL, HMAC-SHA256 signed (`X-WAB-Signature: sha256=…`)
 - **Security** — API token (auto-generated, stored 0600 in the data dir), optional CIDR allow-list, configurable message retention
 - **Self-healing** — auto-reconnect with backoff, QR auto-regeneration while unpaired, automatic wipe + re-pair after server-side logouts (device removed / session replaced), received messages persisted to `messages.jsonl`
 - **Message actions** — reactions, read receipts (chat-wide app-state sync), typing indicators, revoke-for-everyone, and downloads of received media via `/api/v1/media?id=…`
-- **UI** — status/pairing/test-send/token pages, Settings form, log viewer, dashboard widget (setup/status only — no message content on the dashboard)
+- **UI** — Overview, Settings, API & webhooks, Logs, and a dashboard widget that shows status without message content
 
 ## Install
 
@@ -53,9 +53,10 @@ sh ../scripts/install.sh
 
 ## Getting started
 
-1. **Services → WhatsApp Bridge → Settings**: enable the service, adjust listen address/port (default `0.0.0.0:9510`), save & apply.
-2. **Overview → Pair a device**: click **Generate QR** and scan it with WhatsApp (Settings → Linked devices → Link a device), or request a **pairing code** for your phone number.
-3. **Overview → API access**: reveal the token, then call the API.
+1. Open **Services → Messaging Bridges → WhatsApp → Settings**. Enable the bridge, review the listen address and port (default `0.0.0.0:9510`) and select **Save & Apply**.
+2. On **Overview**, scan the QR code under **Linked devices → Link a device** on your phone. Choose **Generate QR code** if none is active. To link without a camera, enter your international number and choose **Get code**.
+3. Once connected, use **Overview** to send text or media. **Unlink account** clears the saved session after confirmation.
+4. Use **API & webhooks → Copy token** to get the API token without displaying it. Configure the webhook in **Settings**, then send a test event from **API & webhooks**. Check **Logs** if the bridge cannot connect.
 
 ## REST API
 
@@ -140,7 +141,7 @@ Webhook deliveries are retried up to 3 times with exponential backoff; the last 
 
 The daemon embeds an [MCP](https://modelcontextprotocol.io) server so downstream AI agents (Claude Code, Cursor, …) can control WhatsApp. It is **off by default** and uses credentials that are fully separate from the API token above.
 
-Enable it in *Services → WhatsApp Bridge → Enable MCP Endpoint* (or `WHATSAPP_MCP_ENABLED=1`), then reload. Optional **MCP Base URL** pins the OAuth discovery URLs when accessed behind a proxy or a stable hostname (e.g. `http://fw.lan:9510`).
+Enable it in *Services → Messaging Bridges → WhatsApp → Settings → Enable MCP Endpoint* (or `WHATSAPP_MCP_ENABLED=1`), then reload. Optional **MCP Base URL** pins the OAuth discovery URLs when accessed behind a proxy or a stable hostname (e.g. `http://fw.lan:9510`).
 
 ### Authentication
 

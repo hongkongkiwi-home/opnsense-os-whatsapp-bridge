@@ -3,25 +3,7 @@
         <id>general.enabled</id>
         <label>Enable WhatsApp Bridge</label>
         <type>checkbox</type>
-        <help>Master switch for the WhatsApp bridge daemon and its REST/SSE API.</help>
-    </field>
-    <field>
-        <id>general.listen_address</id>
-        <label>Listen Address</label>
-        <type>text</type>
-        <help>Address the API binds to. 0.0.0.0 exposes it on all interfaces (token authentication still required).</help>
-    </field>
-    <field>
-        <id>general.listen_port</id>
-        <label>Listen Port</label>
-        <type>text</type>
-        <help>Default is 9510.</help>
-    </field>
-    <field>
-        <id>general.data_dir</id>
-        <label>Data Directory</label>
-        <type>text</type>
-        <help>Directory holding the linked-device session store and API token (default /var/db/whatsapp-bridge).</help>
+        <help>Start the bridge when you apply settings and on boot. Clear this option to stop it.</help>
     </field>
     <field>
         <id>general.device_name</id>
@@ -30,22 +12,66 @@
         <help>Name shown in WhatsApp → Linked devices on the paired phone.</help>
     </field>
     <field>
-        <id>general.webhook_url</id>
-        <label>Webhook URL</label>
-        <type>text</type>
-        <help>Optional. Every bridge event (message received, pairing progress, connection changes) is POSTed here as JSON.</help>
+        <type>header</type>
+        <label>API access</label>
+        <static>true</static>
     </field>
     <field>
-        <id>general.webhook_secret</id>
-        <label>Webhook Secret</label>
+        <id>general.listen_address</id>
+        <label>Listen Address</label>
         <type>text</type>
-        <help>Optional. HMAC-SHA256 secret for the X-WAB-Signature header. Defaults to the API token when empty.</help>
+        <help>The default 0.0.0.0 listens on all IPv4 interfaces. Use Allowed CIDRs to limit access.</help>
+    </field>
+    <field>
+        <id>general.listen_port</id>
+        <label>Listen Port</label>
+        <type>text</type>
+        <help>Default is 9510.</help>
     </field>
     <field>
         <id>general.allowed_cidr</id>
         <label>Allowed CIDRs</label>
         <type>text</type>
-        <help>Optional. Comma-separated CIDR allow-list for API clients (e.g. 192.168.1.0/24,10.0.0.5). Empty allows all.</help>
+        <help>Limit API access to these networks, separated by commas. Leave blank to allow all. Example: 192.168.1.0/24,10.0.0.5</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Messages</label>
+        <static>true</static>
+    </field>
+    <field>
+        <id>general.skip_history_sync</id>
+        <label>Skip History Sync</label>
+        <type>checkbox</type>
+        <help>Recommended. Skip chat-history backfill after pairing to keep the router light.</help>
+    </field>
+    <field>
+        <id>general.message_retention</id>
+        <label>Messages to Keep</label>
+        <type>text</type>
+        <help>How many received messages to keep for the /api/v1/messages endpoint (10–100000, default 500).</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Webhooks</label>
+        <static>true</static>
+    </field>
+    <field>
+        <id>general.webhook_url</id>
+        <label>Webhook URL</label>
+        <type>text</type>
+        <help>Optional. Send events as signed JSON to this URL. After saving, test the receiver under API &amp; webhooks.</help>
+    </field>
+    <field>
+        <id>general.webhook_secret</id>
+        <label>Webhook Secret</label>
+        <type>password</type>
+        <help>Optional. Use up to 128 letters and digits to sign webhook events. Leave blank to use the API token.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>AI agent access (MCP)</label>
+        <static>true</static>
     </field>
     <field>
         <id>general.mcp_enabled</id>
@@ -60,21 +86,20 @@
         <help>Optional. External base URL for MCP/OAuth discovery when behind a proxy or accessed under a stable hostname (e.g. http://fw.lan:9510). Defaults to the request host.</help>
     </field>
     <field>
-        <id>general.skip_history_sync</id>
-        <label>Skip History Sync</label>
-        <type>checkbox</type>
-        <help>Recommended. Skip chat-history backfill after pairing to keep the router light.</help>
-    </field>
-    <field>
-        <id>general.message_retention</id>
-        <label>Message Retention</label>
-        <type>text</type>
-        <help>How many received messages to keep for the /api/v1/messages endpoint (10–100000, default 500).</help>
+        <type>header</type>
+        <label>Service and storage</label>
+        <static>true</static>
     </field>
     <field>
         <id>general.log_level</id>
         <label>Log Level</label>
         <type>dropdown</type>
         <help>Syslog verbosity for the daemon (default info).</help>
+    </field>
+    <field>
+        <id>general.data_dir</id>
+        <label>Data Directory</label>
+        <type>text</type>
+        <help>Directory holding the linked-device session store and API token (default /var/db/whatsapp-bridge).</help>
     </field>
 </form>

@@ -19,18 +19,19 @@ const injectStyles = () => {
     style.textContent = `
         .wb-w-root { container-type: inline-size; min-width: 0; overflow: hidden; padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; font-variant-numeric: tabular-nums; }
         .wb-w-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-        .wb-w-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 1.3; white-space: nowrap; }
-        .wb-w-pill.ok { background: rgba(34, 197, 94, 0.16); color: #22c55e; border: 1px solid rgba(34, 197, 94, 0.38); }
-        .wb-w-pill.warn { background: rgba(245, 158, 11, 0.16); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.40); }
-        .wb-w-pill.err { background: rgba(239, 68, 68, 0.16); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.40); }
-        .wb-w-pill.muted { background: rgba(148, 163, 184, 0.12); color: #9ca3af; border: 1px solid rgba(148, 163, 184, 0.28); }
+        .wb-w-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 13px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+        .wb-w-pill.ok { background: rgba(34, 197, 94, 0.16); color: inherit; border: 1px solid rgba(34, 197, 94, 0.38); }
+        .wb-w-pill.warn { background: rgba(245, 158, 11, 0.16); color: inherit; border: 1px solid rgba(245, 158, 11, 0.40); }
+        .wb-w-pill.err { background: rgba(239, 68, 68, 0.16); color: inherit; border: 1px solid rgba(239, 68, 68, 0.40); }
+        .wb-w-pill.muted { background: rgba(148, 163, 184, 0.12); color: inherit; border: 1px solid rgba(148, 163, 184, 0.28); }
         .wb-w-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor; }
-        .wb-w-dot.glow { box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
-        .wb-w-dot.warn.glow { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24); }
+        .wb-w-pill.ok .wb-w-dot { background: #15945a; }
+        .wb-w-pill.warn .wb-w-dot { background: #db8c0b; }
+        .wb-w-pill.err .wb-w-dot { background: #d64545; }
         .wb-w-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.18); }
         .wb-w-meta-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-        .wb-w-meta-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.65; }
-        .wb-w-meta-val { font-size: 12px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; word-break: normal; }
+        .wb-w-meta-label { font-size: 12px; line-height: 1.4; }
+        .wb-w-meta-val { font-size: 14px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; word-break: normal; }
         .wb-w-empty { text-align: center; padding: 14px 10px; opacity: 0.75; font-size: 12.5px; }
     `;
     document.head.appendChild(style);
@@ -40,7 +41,6 @@ export default class WhatsappBridge extends BaseTableWidget {
     constructor() {
         super();
         this.tickTimeout = 15;
-        this._lastData = null;
         this._retryCount = 0;
     }
 
@@ -67,43 +67,41 @@ export default class WhatsappBridge extends BaseTableWidget {
             data = null;
         }
         if (!data || !data.ok) {
-            if (this._lastData) return;
+            // Replace stale status after one quick retry.
             if (!this._retryCount) {
                 this._retryCount = 1;
                 setTimeout(() => { this.onWidgetTick(); }, 800);
                 return;
             }
-            $root.html(`<div class="wb-w-empty"><span class="wb-w-pill muted"><span class="wb-w-dot"></span>${esc(this.translations.unavailable || 'Unavailable')}</span></div>`);
+            $root.html(`<div class="wb-w-empty"><a href="/ui/whatsappbridge/index" class="wb-w-pill warn"><span class="wb-w-dot"></span>${esc(this.translations.unavailable || 'Unavailable')}</a></div>`);
             return;
         }
         this._retryCount = 0;
-        this._lastData = data;
 
         const sess = data.session || {};
         const pairing = data.pairing || {};
         let cls = 'err';
         let text = this.translations.not_paired || 'Not paired';
-        let dot = 'wb-w-dot err glow';
-        if (data.ban) {
+        if (data.installed === false) {
+            text = this.translations.not_installed || 'Not installed';
+        } else if (!data.session) {
+            cls = 'warn';
+            text = data.service_running ? this.translations.unavailable || 'Unavailable' : this.translations.stopped || 'Stopped';
+        } else if (data.ban) {
             cls = 'err';
             text = this.translations.banned || 'Banned';
-            dot = 'wb-w-dot err glow';
         } else if (data.client_outdated) {
             cls = 'err';
             text = this.translations.outdated || 'Update required';
-            dot = 'wb-w-dot err glow';
         } else if (sess.logged_in && sess.socket_connected) {
             cls = 'ok';
             text = this.translations.connected || 'Connected';
-            dot = 'wb-w-dot glow';
         } else if (sess.logged_in) {
             cls = 'warn';
             text = this.translations.reconnecting || 'Reconnecting';
-            dot = 'wb-w-dot warn glow';
         } else if (pairing.qr_active || pairing.code_active) {
             cls = 'warn';
             text = this.translations.waiting_pair || 'Waiting to pair';
-            dot = 'wb-w-dot warn glow';
         }
 
         const meta = (label, val) => `
@@ -113,23 +111,16 @@ export default class WhatsappBridge extends BaseTableWidget {
             </div>`;
 
         const up = Number(data.uptime_secs || 0);
-        const upStr = up >= 3600 ? Math.floor(up / 3600) + ' h' : Math.round(up / 60) + ' min';
-        const webhookStr = data.webhook_enabled
+        const upStr = data.uptime_secs == null ? '—' : up >= 3600 ? Math.floor(up / 3600) + ' h' : Math.round(up / 60) + ' min';
+        const webhookStr = data.webhook_enabled == null ? '—' : data.webhook_enabled
             ? (this.translations.webhook_on || 'On')
             : (this.translations.webhook_off || 'Off');
         const lastTs = Number(data.last_message_ts || 0);
         const lastStr = lastTs > 0 ? relTime(lastTs) : '—';
-        // When the bridge needs attention (not paired / stopped / reconnecting),
-        // the state pill links to the setup page.
-        const pill = `<span class="wb-w-pill ${cls}"><span class="${dot}"></span>${esc(text)}</span>`;
-        const stateHtml = cls === 'ok'
-            ? pill
-            : `<a href="/ui/whatsappbridge/index" style="text-decoration:none;" title="${esc(this.translations.needs_setup || 'Needs setup')}">${pill}</a>`;
-
         $root.html(`
             <div class="wb-w-top">
-                ${stateHtml}
-                <span class="wb-w-pill ${data.installed ? 'muted' : 'err'}">${data.installed ? 'v' + esc(data.version || '?') : esc(this.translations.not_installed || 'Not installed')}</span>
+                <a href="/ui/whatsappbridge/index" class="wb-w-pill ${cls}"><span class="wb-w-dot"></span>${esc(text)}</a>
+                ${data.version ? `<span class="wb-w-pill muted">v${esc(data.version)}</span>` : ''}
             </div>
             <div class="wb-w-meta">
                 ${meta(this.translations.phone || 'Phone', esc(sess.phone || '—'))}

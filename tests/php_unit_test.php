@@ -50,6 +50,10 @@ $formXml = simplexml_load_string((string)file_get_contents(
 assertTrue($formXml !== false, 'forms/general.xml parses');
 $formFields = [];
 foreach ($formXml->field as $field) {
+    if ((string)$field->type === 'header') {
+        assertTrue(!isset($field->id) && (string)$field->label !== '', 'section headings have a label and no field ID');
+        continue;
+    }
     $id = (string)$field->id;
     assertTrue(str_starts_with($id, 'general.'), "form id prefixed: {$id}");
     $formFields[] = substr($id, strlen('general.'));
@@ -64,8 +68,12 @@ foreach ($modelFields as $field) {
 }
 
 // 3. Menu and ACL wiring.
-$menuXml = file_get_contents("$root/src/opnsense/mvc/app/models/OPNsense/WhatsappBridge/Menu/Menu.xml");
-assertTrue(strpos($menuXml, '/ui/whatsappbridge/index') !== false, 'menu points at the UI route');
+$menuXml = simplexml_load_file("$root/src/opnsense/mvc/app/models/OPNsense/WhatsappBridge/Menu/Menu.xml");
+$bridges = $menuXml->Services->MessagingBridges;
+assertTrue((string)$bridges['VisibleName'] === 'Messaging Bridges', 'shared menu name');
+assertTrue(count($bridges->children()) === 1, 'register only the installed WhatsApp plugin');
+assertTrue((string)$bridges->WhatsappBridge['VisibleName'] === 'WhatsApp', 'distinct WhatsApp entry');
+assertTrue((string)$bridges->WhatsappBridge['url'] === '/ui/whatsappbridge/index', 'menu points at the UI route');
 $aclXml = file_get_contents("$root/src/opnsense/mvc/app/models/OPNsense/WhatsappBridge/ACL/ACL.xml");
 assertTrue(strpos($aclXml, 'ui/whatsappbridge/*') !== false, 'ACL covers ui route');
 assertTrue(strpos($aclXml, 'api/whatsappbridge/*') !== false, 'ACL covers api route');

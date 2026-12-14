@@ -1084,8 +1084,8 @@ async fn oauth_register(State(state): State<SharedState>, body: Bytes) -> Respon
 }
 
 /// Authorization request: validates the client and parks the request in the
-/// admin approval queue. Approval happens via the OPNsense web UI or
-/// `configctl whatsappbridge mcp-approve <id>`.
+/// admin approval queue. Approval happens via the daemon web UI or
+/// `configctl whatsappbridge mcpapprove <id>`.
 async fn oauth_authorize(
     State(state): State<SharedState>,
     QueryRaw(query): QueryRaw,
@@ -1150,9 +1150,9 @@ async fn oauth_authorize(
         &format!(
             "<h2>Pending admin approval</h2>\
              <p>Client <b>{}</b> requests access with scopes: <b>{}</b>.</p>\
-             <p>An administrator must approve this request in the OPNsense web UI \
-             (Services &rarr; WhatsApp Bridge) or via \
-             <code>configctl whatsappbridge mcp-approve {}</code>.</p>\
+             <p>An administrator must approve this request in the WhatsApp Bridge web UI \
+             under <b>MCP for AI agents</b> or via \
+             <code>configctl whatsappbridge mcpapprove {}</code>.</p>\
              <p id=\"status\">Waiting for approval&hellip; <a href=\"{}\">this page</a> redirects \
              automatically once approved. Keep it open.</p>\
              <script>setInterval(function(){{location.reload()}}, 4000);</script>",

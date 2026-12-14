@@ -60,4 +60,4 @@ fi
 /usr/local/etc/rc.syshook.d/start/91-whatsappbridge >/dev/null 2>&1 || true
 EOF
 
-echo "==> Done! Open OPNsense GUI -> Services -> WhatsApp Bridge"
+echo "==> Done! Open OPNsense GUI -> Services -> Messaging Bridges -> WhatsApp"

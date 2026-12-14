@@ -18,7 +18,7 @@ if [ -n "$LATEST" ]; then
     if [ -s "$TMPDIR/pkg" ]; then
         echo "==> Installing release package..."
         pkg add -f "$TMPDIR/pkg"
-        echo "==> os-whatsapp-bridge installed! Open OPNsense GUI -> Services -> WhatsApp Bridge"
+        echo "==> os-whatsapp-bridge installed! Open OPNsense GUI -> Services -> Messaging Bridges -> WhatsApp"
         exit 0
     fi
 fi
@@ -62,4 +62,4 @@ if [ -f /usr/local/etc/rc.configure_plugins ]; then
 fi
 /usr/local/etc/rc.syshook.d/start/91-whatsappbridge >/dev/null 2>&1 || true
 
-echo "==> os-whatsapp-bridge installed! Open OPNsense GUI -> Services -> WhatsApp Bridge"
+echo "==> os-whatsapp-bridge installed! Open OPNsense GUI -> Services -> Messaging Bridges -> WhatsApp"

@@ -12,6 +12,7 @@
             <waiting_pair>Waiting to pair</waiting_pair>
             <not_paired>Not paired</not_paired>
             <not_installed>Not installed</not_installed>
+            <stopped>Stopped</stopped>
             <unavailable>Unavailable</unavailable>
             <phone>Phone</phone>
             <uptime>Uptime</uptime>
@@ -20,7 +21,6 @@
             <webhook_on>On</webhook_on>
             <webhook_off>Off</webhook_off>
             <last_activity>Last activity</last_activity>
-            <needs_setup>Needs setup</needs_setup>
             <banned>Banned by WhatsApp</banned>
             <outdated>Update required</outdated>
         </translations>
