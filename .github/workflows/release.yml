@@ -71,6 +71,9 @@ jobs:
             pkg install -y rust
           run: |
             export CARGO_BUILD_JOBS=2
+            # small CI VM: skip LTO merge (biggest memory spike) and lower codegen units
+            export CARGO_PROFILE_RELEASE_LTO=false
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
             sh ./scripts/build-freebsd.sh
             sh ./scripts/build-pkg.sh
             ls -lh dist/
