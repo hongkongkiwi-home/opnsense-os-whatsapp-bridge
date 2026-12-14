@@ -186,52 +186,63 @@ impl AppState {
         Some((svg, code, expires.duration_since(now).as_secs()))
     }
 
-    pub fn pair_code(&self) -> Option<(String, u64)> {
-        let inner = self.inner.lock().unwrap();
-        let now = Instant::now();
-        let expires = inner.pairing.pair_code_expires?;
-        if expires <= now {
-            return None;
-        }
-        Some((
-            inner.pairing.pair_code.clone()?,
-            expires.duration_since(now).as_secs(),
-        ))
-    }
-
     pub fn status(&self) -> serde_json::Value {
-        let inner = self.inner.lock().unwrap();
         let now = Instant::now();
-        let qr_active = inner.pairing.qr_expires.map(|e| e > now).unwrap_or(false);
-        let code_active = inner
-            .pairing
-            .pair_code_expires
-            .map(|e| e > now)
-            .unwrap_or(false);
-        let pair_code = if code_active {
-            inner.pairing.pair_code.clone().unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let qr_expires_secs;
+        let code_expires_secs;
+        let pair_code;
+        let stored_messages;
+        let restarts;
+        let connected;
+        {
+            let inner = self.inner.lock().unwrap();
+            connected = inner.connected;
+            qr_expires_secs = inner
+                .pairing
+                .qr_expires
+                .filter(|e| *e > now)
+                .map(|e| e.duration_since(now).as_secs())
+                .unwrap_or(0);
+            code_expires_secs = inner
+                .pairing
+                .pair_code_expires
+                .filter(|e| *e > now)
+                .map(|e| e.duration_since(now).as_secs())
+                .unwrap_or(0);
+            pair_code = inner
+                .pairing
+                .pair_code_expires
+                .filter(|e| *e > now)
+                .and_then(|_| inner.pairing.pair_code.clone())
+                .unwrap_or_default();
+            stored_messages = inner.messages.len();
+            restarts = inner.restarts;
+        }
         serde_json::json!({
             "ok": true,
             "version": DAEMON_VERSION,
-            "connected": inner.connected,
+            "connected": connected,
             "session": self.session_info(),
             "device_name": self.cfg.device_name,
             "uptime_secs": self.started.elapsed().as_secs(),
-            "restarts": inner.restarts,
+            "restarts": restarts,
             "webhook_enabled": self.cfg.webhook_url.is_some(),
             "history_sync": !self.cfg.skip_history_sync,
-            "stored_messages": inner.messages.len(),
+            "stored_messages": stored_messages,
             "listen": self.cfg.listen.to_string(),
             "pairing": {
-                "qr_active": qr_active,
-                "code_active": code_active,
+                "qr_active": qr_expires_secs > 0,
+                "code_active": code_expires_secs > 0,
                 "pair_code": pair_code,
-                "last_error": inner.pairing.last_error,
+                "qr_expires_secs": qr_expires_secs,
+                "pair_code_expires_secs": code_expires_secs,
+                "last_error": self.last_pair_error(),
             },
         })
+    }
+
+    fn last_pair_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().pairing.last_error.clone()
     }
 
     pub fn config_summary(&self) -> serde_json::Value {

@@ -153,6 +153,16 @@ PY
     pairrestart) api POST /api/v1/pair/restart ;;
     qr)           api GET /api/v1/qr ;;
     logout)       api POST /api/v1/logout ;;
+    sendmedia)
+        TO="${2:-}" MTYPE="${3:-}" MURL="${4:-}" MCAP="${5:-}"
+        API_BODY="$(TO="$TO" MTYPE="$MTYPE" MURL="$MURL" MCAP="$MCAP" python3 -c 'import json,os
+d={"to":os.environ["TO"],"type":os.environ["MTYPE"],"url":os.environ["MURL"]}
+c=os.environ.get("MCAP","")
+if c:
+    d["caption"]=c
+print(json.dumps(d))')" \
+            api POST /api/v1/send/media
+        ;;
     sendtext)
         TO="${2:-}"; TEXT="${3:-}"
         API_BODY="$(TO="$TO" TEXT="$TEXT" python3 -c 'import json,os; print(json.dumps({"to": os.environ["TO"], "text": os.environ["TEXT"]}))')" \

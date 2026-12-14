@@ -5,23 +5,27 @@ $(document).ready(function () {
         return $('<div>').text(s == null ? '' : String(s)).html();
     }
     function showMsg(text, level) {
-        $('#wb-action-msg')
+        $('#wab-action-msg')
             .removeClass('alert-success alert-danger alert-info alert-warning')
             .addClass('alert-' + (level || 'info'))
             .text(text)
             .show();
         clearTimeout(showMsg._t);
-        showMsg._t = setTimeout(function () { $('#wb-action-msg').fadeOut(); }, 6000);
+        showMsg._t = setTimeout(function () { $('#wab-action-msg').fadeOut(); }, 6000);
     }
     function decodeHtmlEntities(str) {
         var ta = document.createElement('textarea');
         ta.innerHTML = str == null ? '' : String(str);
         return ta.value;
     }
+    function formatCode(code) {
+        return (code || '').replace(/(.{4})(?=.)/g, '$1-$2');
+    }
 
     // ---------- state ----------
     var qrExpiresAt = 0, codeExpiresAt = 0;
     var lastPairing = null;
+    var phase = 'idle'; // idle | qr | code | generating | connected
 
     function statusPill(s) {
         var sess = s.session || {}, pairing = s.pairing || {};
@@ -29,8 +33,16 @@ $(document).ready(function () {
         if (sess.logged_in) return '<span class="label label-warning">Reconnecting…</span>';
         if (pairing.qr_active) return '<span class="label label-warning">Waiting for QR scan</span>';
         if (pairing.code_active) return '<span class="label label-warning">Waiting for pairing code</span>';
+        if (phase === 'generating') return '<span class="label label-warning">Contacting WhatsApp…</span>';
         if (s.service_running) return '<span class="label label-warning">Not paired</span>';
         return '<span class="label label-danger">Service stopped</span>';
+    }
+
+    function showPanel(id) {
+        ['wab-pair-idle', 'wab-pair-qr', 'wab-pair-code', 'wab-pair-generating'].forEach(function (p) {
+            $('#' + p).hide();
+        });
+        if (id) $('#' + id).show();
     }
 
     // ---------- status ----------
@@ -39,69 +51,80 @@ $(document).ready(function () {
             if (!data || !data.ok) return;
             var sess = data.session || {}, pairing = data.pairing || {};
             lastPairing = pairing;
-            $('#wb-install-warning').toggle(!data.installed);
-            $('#wb-status').html(statusPill(data));
-            $('#wb-pid').text(data.service_running ? (data.pid || 'running') : '—');
-            $('#wb-port').text(data.listen_port || '9510');
-            $('#wb-phone').text(sess.phone || '—');
-            $('#wb-device').text(data.device_name || '—');
-            $('#wb-uptime').text(Math.round((data.uptime_secs || 0) / 60) + ' min');
-            $('#wb-stored').text(data.stored_messages != null ? data.stored_messages : '—');
-            $('#wb-webhook').text(data.webhook_enabled ? 'enabled' : 'disabled');
-            $('#wb-version').text(data.version || '—');
-            $('#btn-wb-logout').prop('disabled', !sess.logged_in);
-            $('#btn-wb-pair').prop('disabled', !!sess.logged_in);
-            $('#btn-wb-pair-code').prop('disabled', !!sess.logged_in);
+            $('#wab-install-warning').toggle(!data.installed);
+            $('#wab-status').html(statusPill(data));
+            $('#wab-pid').text(data.service_running ? (data.pid || 'running') : '—');
+            $('#wab-port').text(data.listen_port || '9510');
+            $('#wab-phone').text(sess.phone || '—');
+            $('#wab-device').text(data.device_name || '—');
+            $('#wab-uptime').text(Math.round((data.uptime_secs || 0) / 60) + ' min');
+            $('#wab-stored').text(data.stored_messages != null ? data.stored_messages : '—');
+            $('#wab-webhook').text(data.webhook_enabled ? 'enabled' : 'disabled');
+            $('#wab-version').text(data.version || '—');
+            $('#btn-wab-logout').prop('disabled', !sess.logged_in);
+            $('#btn-wab-qr').prop('disabled', !!sess.logged_in);
+            $('#btn-wab-pair-code').prop('disabled', !!sess.logged_in);
 
-            $('#wb-pair-error').text(pairing.last_error || '').toggle(!!pairing.last_error);
+            $('#wab-pair-error').text(pairing.last_error || '').toggle(!!pairing.last_error);
 
-            // pairing panels
-            var showQr = pairing.qr_active && !sess.logged_in;
-            $('#wb-qr-panel').toggle(!!showQr);
-            $('#wb-code-panel').toggle(!!(pairing.code_active && !sess.logged_in) || !sess.logged_in);
-            if (pairing.code_active && !sess.logged_in) {
-                $('#wb-pair-code').text(formatCode(pairing.pair_code || ''));
+            var loggedIn = !!sess.logged_in;
+            $('#wab-pair-section').toggle(!loggedIn);
+            $('#wab-send-section').toggle(loggedIn);
+            $('#wab-qr-panel').toggle(!!(pairing.qr_active && !loggedIn));
+            $('#wab-code-panel').toggle(!!(pairing.code_active && !loggedIn));
+            $('#wab-pair-idle').toggle(!loggedIn && !pairing.qr_active && !pairing.code_active && phase !== 'generating');
+            $('#wab-pair-generating').toggle(!loggedIn && phase === 'generating');
+
+            if (pairing.code_active && !loggedIn) {
+                $('#wab-pair-code').text(formatCode(pairing.pair_code || ''));
                 codeExpiresAt = Date.now() + (pairing.pair_code_expires_secs || 0) * 1000;
             }
-            if (showQr) {
+            if (pairing.qr_active && !loggedIn) {
                 qrExpiresAt = Date.now() + (pairing.qr_expires_secs || 0) * 1000;
             }
-            // tick countdowns immediately
+
+            // when QR just went active after "generating", load it once
+            if (pairing.qr_active && !loggedIn && phase === 'generating') {
+                phase = 'qr';
+                loadQr();
+            } else if (!pairing.qr_active && phase === 'qr') {
+                phase = 'idle';
+            }
+            if (loggedIn) phase = 'connected';
+
             tickCountdowns();
-            // faster QR polling while a QR is live
-            if (showQr) loadQr();
+            if (pairing.qr_active && !loggedIn) loadQr();
         });
     }
-
-    function formatCode(code) {
-        return (code || '').replace(/(.{4})(?=.)/g, '$1-$2');
-    }
-
-    function tickCountdowns() {
-        var t = Date.now();
-        if (qrExpiresAt > t) {
-            $('#wb-qr-exp').text('expires in ' + Math.ceil((qrExpiresAt - t) / 1000) + 's');
-        } else if (qrExpiresAt) {
-            $('#wb-qr-exp').text('expired — click "New QR"');
-        }
-        if (codeExpiresAt > t) {
-            $('#wb-code-exp').text('valid for ' + Math.ceil((codeExpiresAt - t) / 1000) + 's');
-        } else if (codeExpiresAt) {
-            $('#wb-code-exp').text('expired — request a new code');
-        }
-    }
-    setInterval(tickCountdowns, 500);
 
     // ---------- QR ----------
     function loadQr() {
         ajaxGet('/api/whatsappbridge/service/qr', {}, function (data) {
             if (data && data.ok && data.active && data.qr_svg) {
                 var svg64 = btoa(unescape(encodeURIComponent(data.qr_svg)));
-                $('#wb-qr-box').html('<img src="data:image/svg+xml;base64,' + svg64 + '" style="width:230px;height:230px;display:block;">');
-                $('#wb-qr-exp').text('expires in ' + data.expires_secs + 's');
+                $('#wab-qr-box').html('<img src="data:image/svg+xml;base64,' + svg64 + '" style="width:230px;height:230px;display:block;">');
+                $('#wab-qr-exp').text('expires in ' + data.expires_secs + 's');
+            } else if (phase !== 'generating') {
+                $('#wab-qr-box').html('<div class="text-muted">No active QR — click "New QR".</div>');
+                $('#wab-qr-exp').text('');
             }
         });
     }
+
+    function tickCountdowns() {
+        var t = Date.now();
+        if (qrExpiresAt > t) {
+            $('#wab-qr-exp').text('expires in ' + Math.ceil((qrExpiresAt - t) / 1000) + 's');
+        } else if (qrExpiresAt && phase === 'qr') {
+            $('#wab-qr-exp').text('expired — click "New QR"');
+        }
+        if (codeExpiresAt > t) {
+            $('#wab-code-exp').text('valid for ' + Math.ceil((codeExpiresAt - t) / 1000) + 's');
+        } else if (codeExpiresAt && phase !== 'idle') {
+            $('#wab-code-exp').text('expired — request a new code');
+        }
+    }
+    setInterval(tickCountdowns, 500);
 
     // ---------- logs ----------
     function loadLogs() {
@@ -122,9 +145,9 @@ $(document).ready(function () {
     loadStatus();
     loadLogs();
     setInterval(loadStatus, 3000);
-    // QR refresh cadence: fast while a QR is live (codes rotate every 20-60s)
+    // QR codes rotate every 20-60s while pairing
     setInterval(function () {
-        if (qrExpiresAt > Date.now() && lastPairing && lastPairing.qr_active) loadQr();
+        if (qrExpiresAt > Date.now() && lastPairing && lastPairing.qr_active && phase === 'qr') loadQr();
     }, 3000);
 
     // ---------- actions ----------
@@ -150,9 +173,12 @@ $(document).ready(function () {
     });
 
     $('#btn-wab-qr').click(function () {
+        phase = 'generating';
+        $('#wab-pair-idle').hide();
+        $('#wab-pair-generating').show();
         ajaxCall('/api/whatsappbridge/service/pairRestart', {}, function (data) {
-            if (data && data.ok === false) { showMsg(data.error || 'Failed to restart pairing.', 'danger'); return; }
-            showMsg('Fresh pairing session requested — scan the QR with your phone.', 'info');
+            if (data && data.ok === false) { showMsg(data.error || 'Failed to restart pairing.', 'danger'); }
+            else { showMsg('Fresh pairing session requested — scan the QR with your phone.', 'info'); }
             setTimeout(function () { loadStatus(); loadQr(); }, 1500);
         });
     });
@@ -163,9 +189,9 @@ $(document).ready(function () {
         ajaxCall('/api/whatsappbridge/service/pairCode', { phone: phone }, function (data) {
             if (data && data.ok === false) { showMsg(data.error || 'Pairing code request failed.', 'danger'); return; }
             if (data && data.code) {
-                $('#wb-pair-code').text(formatCode(data.code));
+                $('#wab-pair-code').text(formatCode(data.code));
                 codeExpiresAt = Date.now() + (data.expires_secs || 180) * 1000;
-                $('#wb-code-panel').show();
+                $('#wab-code-panel').show();
                 showMsg('Enter this code in WhatsApp → Linked devices → Link with phone number.', 'info');
             }
             loadStatus();
@@ -176,9 +202,17 @@ $(document).ready(function () {
         ajaxCall('/api/whatsappbridge/service/pairCancel', {}, function () { showMsg('Pairing cancelled.', 'warning'); loadStatus(); });
     });
 
+    $('#wab-pair-code').click(function () {
+        var t = $(this).text().replace(/-/g, '');
+        if (t && navigator.clipboard) {
+            navigator.clipboard.writeText(t);
+            showMsg('Pairing code copied.', 'info');
+        }
+    });
+
     $('#btn-wab-logout').click(function () {
         if (!confirm('Unlink this device from WhatsApp? You will need to pair again.')) { return; }
-        ajaxCall('/api/whatsappbridge/service/logout', {}, function () { showMsg('Device unlinked.', 'warning'); loadStatus(); loadQr(); });
+        ajaxCall('/api/whatsappbridge/service/logout', {}, function () { showMsg('Device unlinked.', 'warning'); loadStatus(); });
     });
 
     $('#btn-wab-token').click(function () {
@@ -210,6 +244,20 @@ $(document).ready(function () {
         });
     });
 
+    $('#btn-wab-send-media').click(function () {
+        var to = $('#wab-send-to').val();
+        var type = $('#wab-media-type').val();
+        var url = $('#wab-media-url').val();
+        var caption = $('#wab-media-cap').val();
+        if (!to || !url) { showMsg('Recipient and media URL are required.', 'warning'); return; }
+        ajaxCall('/api/whatsappbridge/service/sendMedia', { to: to, type: type, url: url, caption: caption }, function (data) {
+            if (data && data.ok === false) { showMsg(data.error || 'Media send failed.', 'danger'); return; }
+            showMsg('Media sent (' + (data && data.message_id ? data.message_id : 'ok') + ').', 'success');
+            $('#wab-media-url').val('');
+            $('#wab-media-cap').val('');
+        });
+    });
+
     $('#btn-wab-webhook-test').click(function () {
         ajaxCall('/api/whatsappbridge/service/webhookTest', {}, function (data) {
             showMsg(data && data.ok !== false ? 'Test event dispatched to the webhook URL.' : 'Dispatch failed.', data && data.ok !== false ? 'success' : 'danger');
@@ -223,7 +271,7 @@ $(document).ready(function () {
 <div id="wab-action-msg" class="alert alert-info" style="display:none; margin:15px 15px 0 15px;"></div>
 
 <div class="content-box" style="padding:15px;">
-    <div id="wab-installed-warning" class="alert alert-danger" style="display:none;">
+    <div id="wab-install-warning" class="alert alert-danger" style="display:none;">
         <strong>{{ lang._('whatsappbridge-daemon is not installed.') }}</strong>
         {{ lang._('Deploy it with scripts/deploy.sh or install the release package.') }}
     </div>
@@ -241,7 +289,8 @@ $(document).ready(function () {
         <div class="col-md-6">
             <table class="table table-condensed table-striped">
                 <tbody>
-                    <tr><td style="width:35%"><strong>{{ lang._('Daemon status') }}</strong></td><td id="wab-daemon-status">-</td></tr>
+                    <tr><td style="width:35%"><strong>{{ lang._('Daemon status') }}</strong></td><td id="wab-status">-</td></tr>
+                    <tr><td><strong>{{ lang._('Daemon PID') }}</strong></td><td id="wab-pid">-</td></tr>
                     <tr><td><strong>{{ lang._('Linked phone') }}</strong></td><td id="wab-phone" style="word-break:break-all;">-</td></tr>
                     <tr><td><strong>{{ lang._('Device name') }}</strong></td><td id="wab-device">-</td></tr>
                     <tr><td><strong>{{ lang._('API port') }}</strong></td><td id="wab-port">-</td></tr>
@@ -261,56 +310,86 @@ $(document).ready(function () {
     </div>
 
     <hr />
-    <h4>{{ lang._('Pair a device') }} <small class="text-muted" style="font-weight:400;">{{ lang._('(WhatsApp → Linked devices)') }}</small></h4>
-    <div id="wab-pair-error" class="alert alert-danger" style="display:none;"></div>
-    <div class="row">
-        <div class="col-md-6" id="wab-qr-panel">
-            <p class="help-block" style="margin-bottom:8px;">
-                <strong>1.</strong> {{ lang._('Generate the QR.') }}
-                <strong>2.</strong> {{ lang._('On the phone: WhatsApp → Settings → Linked devices → Link a device.') }}
-                <strong>3.</strong> {{ lang._('Scan. Codes rotate automatically.') }}
-            </p>
-            <div id="wab-qr-box" style="background:#fff; padding:12px; border-radius:12px; display:inline-block; box-shadow:0 6px 18px rgba(0,0,0,.25);">
-                <div class="text-muted">{{ lang._('No QR yet — click "New QR".') }}</div>
+    <div id="wab-pair-section">
+        <h4>{{ lang._('Pair a device') }} <small class="text-muted" style="font-weight:400;">{{ lang._('(WhatsApp → Linked devices)') }}</small></h4>
+        <div id="wab-pair-error" class="alert alert-danger" style="display:none;"></div>
+        <div class="row">
+            <div class="col-md-6" id="wab-qr-panel">
+                <p class="help-block" style="margin-bottom:8px;">
+                    <strong>1.</strong> {{ lang._('Generate the QR.') }}
+                    <strong>2.</strong> {{ lang._('On the phone: WhatsApp → Settings → Linked devices → Link a device.') }}
+                    <strong>3.</strong> {{ lang._('Scan. Codes rotate automatically.') }}
+                </p>
+                <div id="wab-qr-box" style="background:#fff; padding:12px; border-radius:12px; display:inline-block; box-shadow:0 6px 18px rgba(0,0,0,.25);">
+                    <div class="text-muted">{{ lang._('No QR yet — click "New QR".') }}</div>
+                </div>
+                <div style="margin-top:8px;">
+                    <button id="btn-wab-qr" class="btn btn-primary btn-sm"><i class="fa fa-qrcode"></i> {{ lang._('New QR') }}</button>
+                    <span id="wab-qr-exp" class="text-muted" style="margin-left:8px;"></span>
+                </div>
             </div>
-            <div style="margin-top:8px;">
-                <button id="btn-wab-qr" class="btn btn-primary btn-sm"><i class="fa fa-qrcode"></i> {{ lang._('New QR') }}</button>
-                <span id="wab-qr-exp" class="text-muted" style="margin-left:8px;"></span>
+            <div class="col-md-6" id="wab-code-panel">
+                <p class="help-block" style="margin-bottom:8px;">
+                    {{ lang._('No camera? Link with your phone number:') }} {{ lang._('WhatsApp → Linked devices → Link with phone number.') }}
+                </p>
+                <div class="input-group" style="max-width:360px;">
+                    <input id="wab-phone-input" type="text" class="form-control" placeholder="+64211234567" />
+                    <span class="input-group-btn">
+                        <button id="btn-wab-pair-code" class="btn btn-primary">{{ lang._('Get code') }}</button>
+                        <button id="btn-wab-pair-cancel" class="btn btn-default">{{ lang._('Cancel') }}</button>
+                    </span>
+                </div>
+                <div id="wab-pair-code" style="font-size:32px; letter-spacing:5px; font-weight:bold; margin-top:14px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#2563eb; cursor:pointer;" title="{{ lang._('Click to copy') }}"></div>
+                <div id="wab-code-exp" class="text-muted" style="margin-top:4px;"></div>
+                <div style="margin-top:16px;">
+                    <button id="btn-wab-logout" class="btn btn-danger btn-sm" disabled><i class="fa fa-unlink"></i> {{ lang._('Unlink device') }}</button>
+                </div>
             </div>
         </div>
-        <div class="col-md-6" id="wab-code-panel">
-            <p class="help-block" style="margin-bottom:8px;">
-                {{ lang._('No camera? Link with your phone number:') }} {{ lang._('WhatsApp → Linked devices → Link with phone number.') }}
-            </p>
-            <div class="input-group" style="max-width:360px;">
-                <input id="wab-phone-input" type="text" class="form-control" placeholder="+64211234567" />
-                <span class="input-group-btn">
-                    <button id="btn-wab-pair-code" class="btn btn-primary">{{ lang._('Get code') }}</button>
-                    <button id="btn-wab-pair-cancel" class="btn btn-default">{{ lang._('Cancel') }}</button>
-                </span>
-            </div>
-            <div id="wab-pair-code" style="font-size:32px; letter-spacing:5px; font-weight:bold; margin-top:14px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#2563eb; cursor:pointer;" title="{{ lang._('Click to copy') }}"></div>
-            <div id="wab-code-exp" class="text-muted" style="margin-top:4px;"></div>
-            <div style="margin-top:16px;">
-                <button id="btn-wab-logout" class="btn btn-danger btn-sm" disabled><i class="fa fa-unlink"></i> {{ lang._('Unlink device') }}</button>
-            </div>
+        <div id="wab-pair-idle" class="text-muted" style="margin-top:10px;"></div>
+        <div id="wab-pair-generating" style="margin-top:10px;">
+            <span class="glyphicon glyphicon-refresh"></span> {{ lang._('Requesting a pairing session from WhatsApp…') }}
         </div>
     </div>
 
-    <script>
-    $(document).ready(function () {
-        $('#wab-pair-code').click(function () {
-            var t = $(this).text().replace(/-/g, '');
-            if (t && navigator.clipboard) {
-                navigator.clipboard.writeText(t);
-                $('#wab-action-msg').removeClass('alert-info').addClass('alert-success').text('Pairing code copied.').show();
-            }
-        });
-    });
-    </script>
+    <div id="wab-send-section" style="display:none;">
+        <hr />
+        <h4>{{ lang._('Send a message') }}</h4>
+        <div class="input-group" style="max-width:520px;">
+            <span class="input-group-addon">{{ lang._('To') }}</span>
+            <input id="wab-send-to" type="text" class="form-control" placeholder="+64211234567 or 123456789@g.us" />
+        </div>
+        <div class="input-group" style="max-width:520px; margin-top:6px;">
+            <span class="input-group-addon">{{ lang._('Text') }}</span>
+            <input id="wab-send-text" type="text" class="form-control" placeholder="{{ lang._('Test message from your router') }}" />
+            <span class="input-group-btn">
+                <button id="btn-wab-send" class="btn btn-primary">{{ lang._('Send') }}</button>
+            </span>
+        </div>
+        <div class="row" style="max-width:640px; margin-top:6px;">
+            <div class="col-md-3" style="padding-right:4px;">
+                <select id="wab-media-type" class="form-control">
+                    <option value="image">{{ lang._('Image') }}</option>
+                    <option value="video">{{ lang._('Video') }}</option>
+                    <option value="audio">{{ lang._('Audio') }}</option>
+                    <option value="document">{{ lang._('Document') }}</option>
+                    <option value="sticker">{{ lang._('Sticker') }}</option>
+                </select>
+            </div>
+            <div class="col-md-9" style="padding-left:4px;">
+                <input id="wab-media-url" type="text" class="form-control" placeholder="https://example.com/photo.jpg (media URL)" />
+            </div>
+        </div>
+        <div class="input-group" style="max-width:520px; margin-top:6px;">
+            <input id="wab-media-cap" type="text" class="form-control" placeholder="{{ lang._('Caption / filename (optional)') }}" />
+            <span class="input-group-btn">
+                <button id="btn-wab-send-media" class="btn btn-default">{{ lang._('Send media') }}</button>
+            </span>
+        </div>
+    </div>
 
     <hr />
-    <h4>{{ lang._('API token & test send') }}</h4>
+    <h4>{{ lang._('API token & webhook') }}</h4>
     <div class="row">
         <div class="col-md-6">
             <p class="text-muted">{{ lang._('Bearer token for the REST API on http://&lt;router-ip&gt;:&lt;port&gt;/api/v1/... (full reference in the repo README).') }}</p>
@@ -322,19 +401,8 @@ $(document).ready(function () {
                 </span>
             </div>
         </div>
-        <div class="col-md-6">
-            <div class="input-group" style="max-width:460px;">
-                <input id="wab-send-to" type="text" class="form-control" placeholder="+64211234567 or 123456789@g.us" />
-            </div>
-            <div class="input-group" style="max-width:460px; margin-top:6px;">
-                <input id="wab-send-text" type="text" class="form-control" placeholder="{{ lang._('Test message from your router') }}" />
-                <span class="input-group-btn">
-                    <button id="btn-wab-send" class="btn btn-primary">{{ lang._('Send') }}</button>
-                </span>
-            </div>
-            <div style="margin-top:6px;">
-                <button id="btn-wab-webhook-test" class="btn btn-default btn-sm">{{ lang._('Test webhook') }}</button>
-            </div>
+        <div class="col-md-6" style="padding-top:24px;">
+            <button id="btn-wab-webhook-test" class="btn btn-default btn-sm">{{ lang._('Test webhook') }}</button>
         </div>
     </div>
 </div>

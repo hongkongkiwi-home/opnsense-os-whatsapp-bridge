@@ -1,10 +1,20 @@
 //! Event handling: connection lifecycle, pairing progress, inbound messages.
 
 use crate::state::{AppState, StoredMessage};
+use std::sync::Arc;
 use whatsapp_rust::wacore::types::events::Event;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-pub async fn handle_event(state: &AppState, event: &Event) {
+/// Boxed to break the opaque-type cycle: handle_event → start_bot → the bot's
+/// on_event closure → handle_event.
+pub fn handle_event<'a>(
+    state: &'a Arc<AppState>,
+    event: &'a Event,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(handle_event_inner(state, event))
+}
+
+async fn handle_event_inner(state: &Arc<AppState>, event: &Event) {
     match event {
         Event::Connected(_) => {
             state.set_connected(true);
@@ -56,8 +66,21 @@ pub async fn handle_event(state: &AppState, event: &Event) {
             }));
         }
         Event::PairingQrCodesExhausted(_) => {
-            log::warn!("pairing qr codes exhausted; restart pairing for a fresh code");
+            // QR refs live ~160s total; WA Web regenerates pairing sessions
+            // indefinitely while unpaired, so do the same: schedule a fresh
+            // client (which requests new QR refs) shortly after exhaustion.
+            log::warn!("pairing qr codes exhausted; auto-restarting pairing session");
             state.broadcast(serde_json::json!({"event": "pairing_qr_exhausted"}));
+            let st = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                // Only restart while the session is still unpaired.
+                if !crate::state::AppState::is_logged_in(&st).await {
+                    if let Err(e) = crate::start_bot(st.clone(), false).await {
+                        log::error!("auto pairing restart failed: {e}");
+                    }
+                }
+            });
         }
         Event::LoggedOut(logout) => {
             state.set_logged_in(false);

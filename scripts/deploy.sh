@@ -22,6 +22,9 @@ echo "==> Syncing plugin files to $HOST:/usr/local/ ..."
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel -C "$REPO_ROOT/src" -cf - etc opnsense | \
     ssh $SSH_OPTS "$HOST" "tar --no-same-owner --no-same-permissions -C /usr/local -xf -"
 
+echo "==> Stopping service (binary may be in use)..."
+ssh $SSH_OPTS "$HOST" "sh -c '/usr/local/etc/rc.d/whatsappbridge stop; pkill -f whatsappbridge-daemon; sleep 1'"
+
 echo "==> Uploading daemon binary..."
 cat "$DAEMON_BIN" | ssh $SSH_OPTS "$HOST" "cat > /usr/local/bin/whatsappbridge-daemon"
 

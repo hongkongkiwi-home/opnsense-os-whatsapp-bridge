@@ -8,13 +8,17 @@
 {%   set device_name = OPNsense.WhatsappBridge.general.device_name|default('OPNsense Bridge')|trim %}
 {%   set log_level = OPNsense.WhatsappBridge.general.log_level|default('info')|trim %}
 {%   set retention = OPNsense.WhatsappBridge.general.message_retention|default('500')|trim %}
-{%   set webhook_url = OPNsense.WhatsappBridge.general.webhook_url|default('')|trim %}
-{%   set webhook_secret = OPNsense.WhatsappBridge.general.webhook_secret|default('')|trim %}
-{%   set allowed_cidr = OPNsense.WhatsappBridge.general.allowed_cidr|default('')|trim %}
-{%   set history_sync = OPNsense.WhatsappBridge.general.history_sync|default('0') %}
+{%   set skip_history = '1' if OPNsense.WhatsappBridge.general.skip_history_sync|default('0') != '1' else '0' %}
 whatsappbridge_enable="YES"
 whatsappbridge_data_dir="{{ data_dir }}"
-whatsappbridge_env="WHATSAPP_LISTEN={{ listen_addr }}:{{ listen_port }} WHATSAPP_DATA_DIR={{ data_dir }} WHATSAPP_DEVICE_NAME={{ device_name }} WHATSAPP_LOG_LEVEL={{ log_level }} WHATSAPP_MESSAGE_RETENTION={{ retention }}{% if webhook_url %} WHATSAPP_WEBHOOK_URL={{ webhook_url }}{% endif %}{% if webhook_secret %} WHATSAPP_WEBHOOK_SECRET={{ webhook_secret }}{% endif %}{% if allowed_cidr %} WHATSAPP_ALLOWED_CIDR={{ allowed_cidr }}{% endif %} WHATSAPP_SKIP_HISTORY_SYNC={{ '0' if history_sync == '1' else '1' }}"
+whatsappbridge_listen="{{ listen_addr }}:{{ listen_port }}"
+whatsappbridge_device_name="{{ device_name }}"
+whatsappbridge_log_level="{{ log_level }}"
+whatsappbridge_skip_history_sync="{{ skip_history }}"
+whatsappbridge_message_retention="{{ retention }}"
+whatsappbridge_webhook_url="{{ OPNsense.WhatsappBridge.general.webhook_url|default('')|trim }}"
+whatsappbridge_webhook_secret="{{ OPNsense.WhatsappBridge.general.webhook_secret|default('')|trim }}"
+whatsappbridge_allowed_cidr="{{ OPNsense.WhatsappBridge.general.allowed_cidr|default('')|trim }}"
 {% else %}
 whatsappbridge_enable="NO"
 {% endif %}

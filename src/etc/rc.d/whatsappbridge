@@ -13,15 +13,20 @@ rcvar=whatsappbridge_enable
 load_rc_config $name
 
 : ${whatsappbridge_enable:=NO}
-: ${whatsappbridge_env:=""}
 : ${whatsappbridge_data_dir:=/var/db/whatsapp-bridge}
+: ${whatsappbridge_listen:="0.0.0.0:9510"}
+: ${whatsappbridge_device_name:="OPNsense Bridge"}
+: ${whatsappbridge_log_level:=info}
+: ${whatsappbridge_skip_history_sync:=1}
+: ${whatsappbridge_message_retention:=500}
+: ${whatsappbridge_webhook_url:=""}
+: ${whatsappbridge_webhook_secret:=""}
+: ${whatsappbridge_allowed_cidr:=""}
 
 pidfile=/var/run/whatsappbridge.pid
-command=/usr/sbin/daemon
 procname=/usr/local/bin/whatsappbridge-daemon
-command_args="-r -S -T ${name} -p ${pidfile} /usr/bin/env ${whatsappbridge_env} ${procname}"
 
-start_precmd=whatsappbridge_precmd
+start_cmd=whatsappbridge_start
 stop_postcmd=whatsappbridge_stop_postcmd
 
 whatsappbridge_precmd()
@@ -29,6 +34,30 @@ whatsappbridge_precmd()
     if [ ! -d "${whatsappbridge_data_dir}" ]; then
         mkdir -p -m 700 "${whatsappbridge_data_dir}"
     fi
+}
+
+# Values are passed as individually exported environment variables (never as
+# one flat string) so values containing spaces - like the default device name
+# - survive intact.
+whatsappbridge_start()
+{
+    whatsappbridge_precmd
+    export WHATSAPP_LISTEN="${whatsappbridge_listen}"
+    export WHATSAPP_DATA_DIR="${whatsappbridge_data_dir}"
+    export WHATSAPP_DEVICE_NAME="${whatsappbridge_device_name}"
+    export WHATSAPP_LOG_LEVEL="${whatsappbridge_log_level}"
+    export WHATSAPP_SKIP_HISTORY_SYNC="${whatsappbridge_skip_history_sync}"
+    export WHATSAPP_MESSAGE_RETENTION="${whatsappbridge_message_retention}"
+    if [ -n "${whatsappbridge_webhook_url}" ]; then
+        export WHATSAPP_WEBHOOK_URL="${whatsappbridge_webhook_url}"
+    fi
+    if [ -n "${whatsappbridge_webhook_secret}" ]; then
+        export WHATSAPP_WEBHOOK_SECRET="${whatsappbridge_webhook_secret}"
+    fi
+    if [ -n "${whatsappbridge_allowed_cidr}" ]; then
+        export WHATSAPP_ALLOWED_CIDR="${whatsappbridge_allowed_cidr}"
+    fi
+    /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
 }
 
 whatsappbridge_stop_postcmd()

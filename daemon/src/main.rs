@@ -57,12 +57,19 @@ async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     log::info!("http api listening on {}", cfg.listen);
 
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(state.clone()))
-    .await?;
+    .with_graceful_shutdown(shutdown_signal(state.clone()));
+
+    // Open SSE connections never drain; bound the graceful window.
+    tokio::select! {
+        _ = server => {},
+        _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+            log::info!("graceful window elapsed; exiting for open SSE clients");
+        }
+    }
     Ok(())
 }
 

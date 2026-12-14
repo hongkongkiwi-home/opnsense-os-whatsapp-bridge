@@ -117,6 +117,24 @@ class ServiceController extends ApiControllerBase
         return $this->runJsonAction('sendtext', [$to, $text]);
     }
 
+    public function sendMediaAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $to = (string)$this->request->getPost('to', 'string', '');
+        $type = (string)$this->request->getPost('type', 'string', 'image');
+        $url = (string)$this->request->getPost('url', 'string', '');
+        $caption = (string)$this->request->getPost('caption', 'string', '');
+        if ($to === '' || $url === '') {
+            return ['ok' => false, 'error' => 'to and url are required'];
+        }
+        if (!in_array($type, ['image', 'video', 'audio', 'document', 'sticker'], true)) {
+            return ['ok' => false, 'error' => 'unsupported media type'];
+        }
+        return $this->runJsonAction('sendmedia', [$to, $type, $url, $caption]);
+    }
+
     public function webhookTestAction(): array
     {
         if (!$this->request->isPost()) {

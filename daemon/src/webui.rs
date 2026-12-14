@@ -1,9 +1,9 @@
 //! Embedded single-page web UI (self-contained, no external assets).
 //!
-//! A state-driven pairing wizard: idle → QR scan → pairing code → connected,
-//! with live countdowns, auto QR refresh, live event feed (SSE), message log
-//! and a test sender. NOTE: rendered inside a Rust r#"…"# raw string — never
-//! place a double-quote immediately before a '#' in the HTML/JS below.
+//! State-driven pairing wizard: idle → QR scan → pairing code → connected,
+//! with live countdowns, auto QR refresh, live event feed (SSE), message log,
+//! text + media test sender, and a token gate. NOTE: rendered inside a Rust
+//! r#"…"# raw string — never place a double-quote immediately before '#'.
 
 pub const HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -11,6 +11,7 @@ pub const HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WhatsApp Bridge</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>💬</text></svg>">
 <style>
 :root{
   --bg:#070d1a; --bg2:#0b1424; --card:#101a2e; --card2:#15213a; --line:#22314f;
@@ -23,8 +24,7 @@ body{
   background:radial-gradient(1200px 600px at 80% -10%, #12233f 0%, var(--bg) 55%) fixed, var(--bg);
   color:var(--fg);
   font:14px/1.55 ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
-  -webkit-font-smoothing:antialiased;
-  min-height:100vh;
+  -webkit-font-smoothing:antialiased;min-height:100vh;
 }
 .wrap{max-width:1020px;margin:0 auto;padding:28px 18px 60px}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}
@@ -74,8 +74,8 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px;fl
 .hint ol{margin:8px 0 0;padding-left:18px;display:grid;gap:4px}
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:44px;font-weight:800;letter-spacing:.14em;color:var(--accent);text-shadow:0 0 24px rgba(76,201,240,.35);user-select:all;cursor:pointer}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
-input{background:#0a1120;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:9px 12px;font:inherit;min-width:190px}
-input:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px rgba(59,130,246,.18)}
+input,select{background:#0a1120;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:9px 12px;font:inherit;min-width:180px}
+input:focus,select:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px rgba(59,130,246,.18)}
 button{font:inherit;font-weight:700;border:none;border-radius:10px;padding:9px 16px;cursor:pointer;background:linear-gradient(135deg,#3b82f6,#2563eb);color:#fff;transition:.15s;box-shadow:0 4px 14px rgba(37,99,235,.3)}
 button:hover{filter:brightness(1.12)}
 button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
@@ -109,11 +109,11 @@ button.big{padding:13px 26px;font-size:15px;border-radius:12px}
 .spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:rot .8s linear infinite;vertical-align:-2px;margin-right:6px}
 @keyframes rot{to{transform:rotate(360deg)}}
 footer{color:var(--dim);font-size:11.5px;margin-top:26px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
-footer a{color:var(--muted)}
 .hidden{display:none!important}
 .tokenbox{max-width:430px;margin:40px auto}
 label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-weight:600}
-.divider{height:1px;background:var(--line);margin:14px 0}
+curlbox{display:block}
+pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padding:12px;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--muted);overflow:auto;white-space:pre-wrap;word-break:break-all;position:relative;margin:8px 0 0}
 </style>
 </head>
 <body>
@@ -128,7 +128,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
     </div>
     <div class="head-right">
       <span id="hero-pill" class="pill off"><span class="dot"></span><span id="hero-text">connecting…</span></span>
-      <button class="ghost" id="btn-logout" style="display:none">&#128279; Unlink</button>
+      <button class="ghost danger" id="btn-logout" style="display:none">&#128279; Unlink</button>
     </div>
   </header>
 
@@ -141,7 +141,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
       <button id="btn-token">Unlock</button>
     </div>
     <p class="hint" style="margin-top:10px">The token is generated on first daemon start. On the firewall:
-    <span class="mono">cat WHATSAPP_DATA_DIR/api-token</span>, or reveal it in Services → WhatsApp Bridge.</p>
+    <span class="mono">cat /var/db/whatsapp-bridge/api-token</span>, or reveal it in Services → WhatsApp Bridge.</p>
     <div class="banner err" id="token-err"></div>
   </div>
 
@@ -162,6 +162,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
         </div>
       </div>
       <div id="pair-error" class="banner err"></div>
+      <div id="pair-ok" class="banner ok"></div>
     </div>
 
     <!-- pairing wizard -->
@@ -173,9 +174,14 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
         <div class="step" id="step3"><span class="n">3</span> Connected</div>
       </div>
 
-      <div id="pair-idle">
-        <p class="hint">Link your WhatsApp account as a <b>companion device</b> of this router, the same
-        way WhatsApp Web does. Choose a method below — both run in parallel, first one wins.</p>
+      <div id="pair-generating" class="hidden">
+        <span class="spin"></span><span class="hint">Requesting a pairing session from WhatsApp…</span>
+      </div>
+
+      <div id="pair-idle" class="hidden">
+        <p class="hint">Link your WhatsApp account to this router as a <b>companion device</b> — the same
+        mechanism WhatsApp Web uses. Pick a method below; both run in parallel and whichever you
+        finish first wins.</p>
         <div class="row" style="align-items:stretch">
           <button class="big" id="btn-qr-start">&#128247; Pair with QR code</button>
           <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:260px">
@@ -204,7 +210,7 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
               </ol>
             </div>
             <div class="count"><i id="qr-bar"></i></div>
-            <div class="hint">Code refreshes automatically &middot; <span id="qr-exp" class="mono"></span></div>
+            <div class="hint">Codes rotate automatically &middot; <span id="qr-exp" class="mono"></span></div>
             <div class="row">
               <button class="ghost" id="btn-qr-refresh">&#8635; New code</button>
             </div>
@@ -216,11 +222,12 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
         <p class="hint"><b>On your phone:</b> WhatsApp → <b>Linked devices</b> → <b>Link with phone number</b>,
         then enter this code:</p>
         <div class="row" style="margin:14px 0 4px">
-          <div class="code" id="code" title="click to copy">—————­———</div>
+          <div class="code" id="code" title="click to copy">——————</div>
           <button class="ghost" id="btn-code-copy">Copy</button>
         </div>
         <div class="count"><i id="code-bar"></i></div>
-        <div class="hint">Valid for <span id="code-exp" class="mono"></span> &middot; <button class="ghost" id="btn-code-cancel" style="padding:5px 12px;font-size:12px">Cancel</button></div>
+        <div class="hint">Valid for <span id="code-exp" class="mono"></span> &middot;
+        <button class="ghost" id="btn-code-cancel" style="padding:5px 12px;font-size:12px">Cancel</button></div>
       </div>
 
       <div id="pair-wait" class="hidden" style="margin-top:14px">
@@ -228,16 +235,29 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
       </div>
     </div>
 
-    <!-- send test -->
+    <!-- send -->
     <div class="card" id="card-send">
-      <h2>Send a test message</h2>
+      <h2>Send a message</h2>
       <div class="row" style="margin-top:0">
         <input id="to" placeholder="+64 21 234 5678 or 123456789@g.us" style="flex:1;min-width:220px">
         <input id="text" placeholder="Hello from your router" style="flex:2;min-width:220px">
         <button id="btn-send">&#10148; Send</button>
       </div>
-      <p class="hint" style="margin-top:8px">Bare numbers go to individual chats; group IDs end in <span class="mono">@g.us</span>.
-      Full API: <span class="mono">/api/v1/send/text</span>, <span class="mono">/api/v1/send/media</span> (docs in the repo README).</p>
+      <div class="row">
+        <select id="mtype" style="min-width:110px">
+          <option value="image">image</option>
+          <option value="video">video</option>
+          <option value="audio">audio</option>
+          <option value="document">document</option>
+          <option value="sticker">sticker</option>
+        </select>
+        <input id="murl" placeholder="https://example.com/photo.jpg  (media URL)" style="flex:2;min-width:220px">
+        <input id="mcap" placeholder="caption / filename (optional)" style="flex:1;min-width:180px">
+        <button class="ghost" id="btn-send-media">Send media</button>
+      </div>
+      <p class="hint" style="margin-top:8px">Bare numbers go to individual chats; group IDs end in
+      <span class="mono">@g.us</span>. The API accepts base64 media too — see
+      <span class="mono">/api/v1/send/media</span> in the README.</p>
     </div>
 
     <div class="grid2">
@@ -251,9 +271,19 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
       </div>
     </div>
 
+    <!-- api token -->
+    <div class="card">
+      <h2>API access</h2>
+      <div class="hint" style="margin-top:0">All <span class="mono">/api/v1/…</span> endpoints need
+      <span class="mono">Authorization: Bearer &lt;token&gt;</span>. The token lives in
+      <span class="mono">/var/db/whatsapp-bridge/api-token</span> — you used it to open this page — and can
+      also be revealed in the OPNsense UI (Services → WhatsApp Bridge). &nbsp;
+      <button class="ghost" id="btn-curl" style="padding:4px 10px;font-size:11.5px">Copy curl examples</button></div>
+      <pre class="curl hidden" id="curl"></pre>
+    </div>
+
     <footer>
       <span>whatsappbridge-daemon <span class="mono" id="ver2"></span></span>
-      <span>API base <span class="mono" id="api-base"></span></span>
       <span>powered by whatsapp-rust</span>
       <span style="margin-left:auto">Unofficial client — may violate Meta ToS</span>
     </footer>
@@ -267,12 +297,13 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-wei
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem('wab-token') || '';
 let lastStatus = null;
-let qrExpiresAt = 0, codeExpiresAt = 0;
+let qrExpiresAt = 0, codeExpiresAt = 0, generatingUntil = 0;
 let es = null;
 
 const esc = (s) => (s ?? '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const now = () => Date.now();
 const hhmmss = (ts) => new Date(ts).toLocaleTimeString();
+const fmtUptime = (s) => s >= 3600 ? Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m' : s >= 60 ? Math.floor(s/60)+' min' : s+'s';
 
 function toast(text, kind) {
   const el = document.createElement('div');
@@ -288,8 +319,7 @@ async function api(path, opts = {}) {
     headers: Object.assign({ 'Authorization': 'Bearer ' + token }, opts.headers || {})
   }));
   if (res.status === 401) { showTokenGate('Invalid or missing token.'); throw new Error('unauthorized'); }
-  const data = await res.json().catch(() => ({ ok: false, error: res.status + ' ' + res.statusText }));
-  return data;
+  return res.json().catch(() => ({ ok: false, error: res.status + ' ' + res.statusText }));
 }
 
 function showTokenGate(err) {
@@ -309,8 +339,7 @@ $('btn-token').onclick = () => {
 };
 
 function setHero(kind, text) {
-  const pill = $('hero-pill');
-  pill.className = 'pill ' + kind;
+  $('hero-pill').className = 'pill ' + kind;
   $('hero-text').textContent = text;
 }
 
@@ -318,88 +347,98 @@ function setSteps(n) {
   ['step1','step2','step3'].forEach((id, i) => {
     const el = $(id);
     el.className = 'step' + (i + 1 < n ? ' done' : i + 1 === n ? ' active' : '');
-    if (i + 1 < n) el.querySelector('.n').textContent = '✓';
-    else el.querySelector('.n').textContent = String(i + 1);
+    el.querySelector('.n').textContent = (i + 1 < n) ? '✓' : String(i + 1);
   });
 }
 
-let phase = 'idle'; // idle | qr | code | connected | wait
-
-function renderPairing(s) {
-  const sess = s.session || {};
-  const pairing = s.pairing || {};
-  const loggedIn = !!sess.logged_in;
-  $('card-pairing').style.display = loggedIn ? 'none' : '';
-  $('card-send').style.display = loggedIn ? '' : 'none';
-  $('btn-logout').style.display = loggedIn ? '' : 'none';
-  $('pair-error').style.display = pairing.last_error ? 'block' : 'none';
-  $('pair-error').textContent = pairing.last_error || '';
-
-  if (loggedIn) {
-    phase = 'connected';
-    setSteps(3);
-    $('pair-idle').classList.add('hidden');
-    $('pair-qr').classList.add('hidden');
-    $('pair-code').classList.add('hidden');
-    $('pair-wait').classList.add('hidden');
-    return;
-  }
-  if (pairing.code_active) {
-    phase = 'code';
-    setSteps(2);
-    $('pair-idle').classList.add('hidden');
-    $('pair-qr').classList.toggle('hidden', !pairing.qr_active);
-    $('pair-code').classList.remove('hidden');
-    $('pair-wait').classList.add('hidden');
-    codeExpiresAt = now() + (pairing.pair_code_expires_secs || 0) * 1000;
-    $('code').textContent = formatCode(pairing.pair_code || '');
-    return;
-  }
-  if (pairing.qr_active) {
-    phase = 'qr';
-    setSteps(2);
-    $('pair-idle').classList.add('hidden');
-    $('pair-qr').classList.remove('hidden');
-    $('pair-code').classList.add('hidden');
-    $('pair-wait').classList.add('hidden');
-    qrExpiresAt = now() + (pairing.qr_expires_secs || 0) * 1000;
-    return;
-  }
-  phase = 'idle';
-  setSteps(1);
-  $('pair-idle').classList.remove('hidden');
-  $('pair-qr').classList.add('hidden');
-  $('pair-code').classList.add('hidden');
-  $('pair-wait').classList.add('hidden');
-  $('pair-idle').style.opacity = '.99';
-}
-
-function formatCode(code) {
-  return code.replace(/(.{4})(?=.)/g, '$1\u2009');
-}
+let phase = 'idle';
+const GEN_WINDOW = 25000;
 
 function renderStatus(s) {
   lastStatus = s;
   const sess = s.session || {};
+  const pairing = s.pairing || {};
   $('ver').textContent = 'v' + s.version;
   $('ver2').textContent = 'v' + s.version;
   $('api-base').textContent = location.host;
   $('st-device').textContent = s.device_name || '—';
-  $('st-uptime').textContent = Math.round((s.uptime_secs || 0) / 60) + ' min';
+  $('st-uptime').textContent = fmtUptime(s.uptime_secs || 0);
   $('st-msgs').textContent = s.stored_messages != null ? s.stored_messages : '—';
   $('st-webhook').textContent = s.webhook_enabled ? 'enabled' : 'disabled';
   $('msg-count').textContent = s.stored_messages || 0;
 
   const loggedIn = !!sess.logged_in, conn = !!sess.socket_connected;
-  if (loggedIn && conn) setHero('ok', 'Connected');
-  else if (loggedIn) setHero('warn', 'Reconnecting…');
-  else if (phase === 'qr' || phase === 'code' || phase === 'wait') setHero('warn', 'Waiting to pair');
-  else setHero('err', 'Not paired');
+  $('btn-logout').style.display = loggedIn ? '' : 'none';
+  $('card-send').style.display = loggedIn ? '' : 'none';
+  $('hero-phone').textContent = sess.phone || '';
 
-  $('hero-phone').textContent = sess.phone || (loggedIn ? '' : '');
-  $('hero-big').classList.remove('sk');
-  $('hero-big').textContent = loggedIn ? 'Linked to WhatsApp' : 'Not linked yet';
-  renderPairing(s);
+  if (loggedIn && conn) {
+    setHero('ok', 'Connected');
+    $('hero-big').textContent = 'Linked to WhatsApp';
+    if (phase !== 'connected') toast('WhatsApp linked successfully!', 'ok');
+    phase = 'connected';
+    setSteps(3);
+  } else if (loggedIn) {
+    setHero('warn', 'Reconnecting…');
+    $('hero-big').textContent = 'Linked to WhatsApp';
+    phase = 'connected';
+    setSteps(3);
+  } else if (pairing.qr_active) {
+    setHero('warn', 'Waiting for QR scan');
+    $('hero-big').textContent = 'Scan the code with your phone';
+    phase = 'qr';
+    setSteps(2);
+    qrExpiresAt = now() + (pairing.qr_expires_secs || 0) * 1000;
+  } else if (pairing.code_active) {
+    setHero('warn', 'Waiting for pairing code entry');
+    $('hero-big').textContent = 'Enter the code on your phone';
+    phase = 'code';
+    setSteps(2);
+    codeExpiresAt = now() + (pairing.pair_code_expires_secs || 0) * 1000;
+    $('code').textContent = formatCode(pairing.pair_code || '');
+  } else if (now() < generatingUntil) {
+    setHero('warn', 'Contacting WhatsApp…');
+    $('hero-big').textContent = 'Generating pairing session';
+    phase = 'generating';
+    setSteps(1);
+  } else {
+    setHero('err', 'Not paired');
+    $('hero-big').textContent = 'Not linked yet';
+    phase = 'idle';
+    setSteps(1);
+  }
+
+  $('pair-error').style.display = pairing.last_error ? 'block' : 'none';
+  $('pair-error').textContent = pairing.last_error || '';
+
+  // wizard panels
+  const showWizard = !loggedIn;
+  $('card-pairing').style.display = showWizard ? '' : 'none';
+  $('card-send').style.display = loggedIn ? '' : 'none';
+  $('btn-logout').style.display = loggedIn ? '' : 'none';
+  if (!showWizard) { hideAllPairPanels(); return; }
+  if (phase === 'qr') {
+    showPairPanel('pair-qr');
+  } else if (phase === 'code') {
+    showPairPanel('pair-code');
+  } else if (phase === 'generating') {
+    showPairPanel('pair-generating');
+  } else {
+    showPairPanel('pair-idle');
+  }
+  $('pair-wait').classList.add('hidden');
+}
+
+function hideAllPairPanels() {
+  ['pair-idle','pair-qr','pair-code','pair-generating','pair-wait'].forEach(id => $(id).classList.add('hidden'));
+}
+function showPairPanel(id) {
+  hideAllPairPanels();
+  $(id).classList.remove('hidden');
+}
+
+function formatCode(code) {
+  return code.replace(/(.{4})(?=.)/g, '$1\u2009');
 }
 
 function renderQr(data) {
@@ -411,14 +450,15 @@ function renderQr(data) {
 async function refreshStatus() {
   try {
     const s = await api('/api/v1/status');
-    if (!s || !s.ok) return;
-    renderStatus(s);
+    if (s && s.ok) renderStatus(s);
   } catch (e) { if (e.message !== 'unauthorized') toast('status: ' + e.message, 'err'); }
 }
 
 async function refreshQr() {
-  const d = await api('/api/v1/qr');
-  renderQr(d);
+  try {
+    const d = await api('/api/v1/qr');
+    renderQr(d);
+  } catch (_) {}
 }
 
 async function refreshMessages() {
@@ -428,7 +468,7 @@ async function refreshMessages() {
   if (!d.messages.length) { box.innerHTML = '<div class="hint">No messages received yet.</div>'; return; }
   box.innerHTML = d.messages.map(m => `
     <div class="msgrow">
-      <span class="who ${m.from_me ? 'me' : ''}">${esc(m.from_me ? 'me' : m.sender)}</span>
+      <span class="who ${m.from_me ? 'me' : ''}" title="${esc(m.chat)}">${esc(m.from_me ? 'me' : m.sender)}</span>
       <span class="txt">${esc(m.text || '[' + m.kind + ']')} <span class="tag">${esc(m.kind)}</span></span>
       <span class="when">${hhmmss(m.ts * 1000)}</span>
     </div>`).join('');
@@ -436,65 +476,71 @@ async function refreshMessages() {
 
 function tick() {
   const t = now();
-  const upd = (exp, bar, label) => {
+  const upd = (exp, bar, label, window) => {
     if (!exp || exp <= t) {
       if (exp) { $(bar).style.transform = 'scaleX(0)'; $(label).textContent = 'expired'; }
       return;
     }
     const remainMs = exp - t;
-    const frac = Math.max(0, Math.min(1, remainMs / 60000));
+    const frac = Math.max(0, Math.min(1, remainMs / window));
     $(bar).style.transform = 'scaleX(' + frac + ')';
     $(label).textContent = 'expires in ' + Math.ceil(remainMs / 1000) + 's';
   };
-  upd(qrExpiresAt, 'qr-bar', 'qr-exp');
-  upd(codeExpiresAt, 'code-bar', 'code-exp');
+  upd(qrExpiresAt, 'qr-bar', 'qr-exp', 60000);
+  upd(codeExpiresAt, 'code-bar', 'code-exp', 180000);
 }
 setInterval(tick, 300);
 
-// pollers
 setInterval(refreshStatus, 2500);
 setInterval(() => { if (phase === 'qr') refreshQr(); }, 2000);
 setInterval(() => { if (phase === 'connected') refreshMessages(); }, 5000);
 
-// SSE event feed
 function connectSse() {
   if (!token || es) return;
   es = new EventSource('/api/v1/events?token=' + encodeURIComponent(token));
   es.onmessage = (e) => {
     try {
       const v = JSON.parse(e.data);
+      const kind = v.event || '?';
+      const cls = kind.includes('success') || kind === 'connected' ? 'ok'
+        : (kind.includes('error') || kind.includes('out')) ? 'err' : 'warn';
       const ln = document.createElement('div');
       ln.className = 'ln';
-      const kind = v.event || '?';
-      const cls = kind.includes('success') || kind === 'connected' ? 'ok' : kind.includes('error') || kind.includes('out') ? 'err' : 'warn';
       ln.innerHTML = '<span class="t">' + hhmmss(now()) + '</span><span><span class="tag ' + cls + '">' + esc(kind) + '</span> ' +
         esc(v.data && v.data.text ? (v.data.sender + ': ' + v.data.text) : '') + '</span>';
       const log = $('log');
+      if (log.querySelector('.hint')) log.innerHTML = '';
       log.prepend(ln);
       while (log.children.length > 150) log.lastChild.remove();
-      if (kind === 'pair_success') toast('Paired successfully!', 'ok');
+      if (kind === 'pair_success') { toast('Paired successfully!', 'ok'); refreshStatus(); }
       if (kind === 'message') refreshMessages();
     } catch (_) {}
   };
-  es.onerror = () => { /* EventSource auto-reconnects */ };
+  es.onerror = () => {};
 }
 
-// actions
+// ---------- actions ----------
 $('btn-qr-start').onclick = $('btn-qr-refresh').onclick = async (e) => {
-  e.target.disabled = true;
+  e.currentTarget.disabled = true;
+  generatingUntil = now() + GEN_WINDOW;
+  phase = 'generating';
   try {
     const d = await api('/api/v1/pair/restart', { method: 'POST' });
     if (!d.ok) throw new Error(d.error || 'failed');
     toast('Pairing session started — scan the QR.', 'ok');
-    phase = 'wait';
-    setTimeout(() => { refreshStatus(); refreshQr(); }, 1200);
-  } catch (err) { toast('Restart pairing: ' + err.message, 'err'); }
-  e.target.disabled = false;
+    refreshStatus();
+  } catch (err) {
+    toast('Restart pairing: ' + err.message, 'err');
+    generatingUntil = 0;
+    refreshStatus();
+  }
+  e.currentTarget.disabled = false;
 };
 
 $('btn-code-get').onclick = async () => {
   const phone = $('phone').value.trim();
   if (!phone) { toast('Enter your phone number first.', 'warn'); return; }
+  $('btn-code-get').disabled = true;
   try {
     const d = await api('/api/v1/pair/code', { method: 'POST', body: JSON.stringify({ phone }) });
     if (!d.ok) throw new Error(d.error || 'failed');
@@ -503,6 +549,7 @@ $('btn-code-get').onclick = async () => {
     toast('Enter the code on your phone.', 'ok');
     refreshStatus();
   } catch (err) { toast('Pairing code: ' + err.message, 'err'); }
+  $('btn-code-get').disabled = false;
 };
 
 $('btn-code-cancel').onclick = async () => {
@@ -533,9 +580,48 @@ $('btn-send').onclick = async () => {
   $('btn-send').disabled = false;
 };
 
-$('code').onclick = () => {
+$('btn-send-media').onclick = async () => {
+  const to = $('to').value.trim(), url = $('murl').value.trim();
+  if (!to || !url) { toast('Recipient and media URL required.', 'warn'); return; }
+  const body = { to, type: $('mtype').value, url };
+  const cap = $('mcap').value.trim();
+  if (cap) { if ($('mtype').value === 'document') body.filename = cap; else body.caption = cap; }
+  $('btn-send-media').disabled = true;
+  try {
+    const d = await api('/api/v1/send/media', { method: 'POST', body: JSON.stringify(body) });
+    if (!d.ok) throw new Error(d.error || 'failed');
+    toast('Media sent (' + d.message_id + ').', 'ok');
+    $('murl').value = ''; $('mcap').value = '';
+  } catch (err) { toast('Send media: ' + err.message, 'err'); }
+  $('btn-send-media').disabled = false;
+};
+
+$('code').onclick = $('btn-code-copy').onclick = () => {
   const code = lastStatus && lastStatus.pairing ? lastStatus.pairing.pair_code : '';
   if (code && navigator.clipboard) { navigator.clipboard.writeText(code); toast('Code copied.', 'ok'); }
+};
+
+$('btn-curl').onclick = () => {
+  const el = $('curl');
+  const base = location.origin;
+  el.textContent = [
+    '# status',
+    'curl -s -H "Authorization: Bearer $TOKEN" ' + base + '/api/v1/status',
+    '',
+    '# send a text',
+    'curl -s -X POST -H "Authorization: Bearer $TOKEN" -H \'Content-Type: application/json\' \\',
+    "     -d '{\"to\":\"+64211234567\",\"text\":\"Hello\"}' \\",
+    '     ' + base + '/api/v1/send/text',
+    '',
+    '# send an image by URL',
+    'curl -s -X POST -H "Authorization: Bearer $TOKEN" -H \'Content-Type: application/json\' \\',
+    "     -d '{\"to\":\"+64211234567\",\"type\":\"image\",\"url\":\"https://example.com/cat.jpg\"}' \\",
+    '     ' + base + '/api/v1/send/media',
+    '',
+    '# live events',
+    'curl -s -N -H "Authorization: Bearer $TOKEN" ' + base + '/api/v1/events'
+  ].join('\n');
+  el.classList.toggle('hidden');
 };
 
 if (!token) showTokenGate();
