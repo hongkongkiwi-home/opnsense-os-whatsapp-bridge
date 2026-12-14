@@ -170,12 +170,25 @@ async fn stop_current_bot(state: &Arc<AppState>) {
         if client.is_logged_in() {
             // Best-effort presence cleanup so the phone does not show this
             // device as online while the daemon is stopped or restarting.
-            if let Err(e) = client.presence().set_unavailable().await {
-                log::debug!("presence set_unavailable failed: {e}");
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.presence().set_unavailable(),
+            )
+            .await
+            .is_err()
+            {
+                log::debug!("presence set_unavailable timed out");
             }
         }
         log::info!("stopping previous bot instance");
-        let _ = handle.shutdown().await;
+        // Bound the shutdown: a wedged socket must not stall service stop
+        // (rc.d waits on the child pid before respawning).
+        if tokio::time::timeout(std::time::Duration::from_secs(10), handle.shutdown())
+            .await
+            .is_err()
+        {
+            log::warn!("bot shutdown timed out; abandoning instance");
+        }
     }
 }
 

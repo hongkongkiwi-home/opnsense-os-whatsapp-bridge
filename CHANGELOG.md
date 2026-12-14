@@ -22,6 +22,7 @@ All notable changes to this project are documented here. Format based on [Keep a
 ### Fixed
 - Server ban / outdated-build / expiration events were silently ignored (`_ => {}`).
 - Daemon restart loop: the graceful-shutdown `select!` raced the HTTP server against a bare 8-second sleep, so every instance exited after 8s and `daemon(8) -r` respawned it indefinitely. The drain window now only starts after a real shutdown signal.
+- `service whatsappbridge stop/restart` never stopped the service: `daemon(8) -r` respawns the child whenever it exits, so rc.d now signals the supervisor first. Bot shutdown (and presence cleanup) is bounded to 10s/5s so a wedged socket cannot stall the stop either.
 - README REST reference was missing 5 endpoints.
 
 ## [1.2.2] - 2026-12-15
