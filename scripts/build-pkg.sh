@@ -29,7 +29,7 @@ if [ -z "$DAEMON_BIN" ]; then
 fi
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/usr/local" "$OUT_DIR"
+mkdir -p "$STAGE/usr/local/bin" "$STAGE/usr/local" "$OUT_DIR"
 
 cp -R "$REPO_ROOT/src/etc" "$REPO_ROOT/src/opnsense" "$STAGE/usr/local/"
 
