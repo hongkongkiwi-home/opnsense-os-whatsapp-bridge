@@ -150,7 +150,9 @@ fi
 echo "==> Cross-compiling whatsappbridge-daemon for ${TARGET} (FreeBSD ${FREEBSD_REL}, CC=${CROSS_CC})..."
 cd "$REPO_ROOT/daemon"
 
-FREEBSD_VER="14.0"
+# FreeBSD target version follows the sysroot release major (14.4-RELEASE ->
+# freebsd14.0 target triple) so bumping FREEBSD_REL keeps CFLAGS consistent.
+FREEBSD_VER="$(echo "${FREEBSD_REL}" | cut -d. -f1).0"
 TARGET_UPPER="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
 TARGET_LOWER="$(echo "$TARGET" | tr '-' '_')"
 export CARGO_TARGET_${TARGET_UPPER}_LINKER="$LINKER_WRAPPER"

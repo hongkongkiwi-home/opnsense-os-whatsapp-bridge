@@ -744,7 +744,7 @@ async fn send_media_tool(state: &SharedState, args: &Value) -> Result<Value, Str
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, stripped.trim())
             .map_err(|e| format!("invalid base64 payload: {e}"))?
     } else if let Some(url) = s("url") {
-        crate::webhook::fetch_media(&state.http, url, 64 * 1024 * 1024)
+        crate::webhook::fetch_media(state, url, 64 * 1024 * 1024)
             .await
             .map(|(bytes, _)| bytes)?
     } else {
@@ -946,7 +946,7 @@ async fn oauth_authorize(
         return error_page("invalid_request", "unknown client_id");
     };
     let redirect_uri = get("redirect_uri").to_string();
-    if redirect_uri.is_empty() || !client.redirect_uris.iter().any(|u| *u == redirect_uri) {
+    if redirect_uri.is_empty() || !client.redirect_uris.contains(&redirect_uri) {
         // Exact match against registered URIs (redirect protection).
         return error_page(
             "invalid_request",

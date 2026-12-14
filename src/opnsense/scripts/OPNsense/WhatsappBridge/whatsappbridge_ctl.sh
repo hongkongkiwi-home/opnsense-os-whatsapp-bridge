@@ -89,16 +89,25 @@ reconfigure() {
 
 case "$ACTION" in
     reconfigure) reconfigure ;;
-    start)       svc_cmd start; echo '{"ok":true,"action":"start"}' ;;
-    stop)        svc_cmd stop; echo '{"ok":true,"action":"stop"}' ;;
-    restart)     svc_cmd restart; echo '{"ok":true,"action":"restart"}' ;;
+    start)
+        svc_cmd start && S_OK=true || S_OK=false
+        echo "{\"ok\":${S_OK:-false},\"action\":\"start\"}" ;;
+    stop)
+        svc_cmd stop && S_OK=true || S_OK=false
+        echo "{\"ok\":${S_OK:-false},\"action\":\"stop\"}" ;;
+    restart)
+        svc_cmd restart && S_OK=true || S_OK=false
+        echo "{\"ok\":${S_OK:-false},\"action\":\"restart\"}" ;;
     status)
         INSTALLED="false"; RUNNING="false"; PID=""
         [ -x "$BIN" ] && INSTALLED="true"
         if [ -f /var/run/whatsappbridge.pid ]; then
             PID="$(cat /var/run/whatsappbridge.pid 2>/dev/null || true)"
             if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-                RUNNING="true"
+                # PID reuse guard: only trust it if the process is the daemon.
+                if ps -o comm= -p "$PID" 2>/dev/null | grep -q whatsappbridge; then
+                    RUNNING="true"
+                fi
             fi
         fi
         DAEMON="$(api GET /api/v1/status)"

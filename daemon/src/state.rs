@@ -1,8 +1,8 @@
 //! Shared runtime state: connection snapshot, pairing progress, message ring log.
 
 use serde::Serialize;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use whatsapp_rust::bot::BotHandle;
 
@@ -57,6 +57,9 @@ struct Inner {
     pairing: Pairing,
     messages: VecDeque<StoredMessage>,
     media: std::collections::HashMap<u64, MediaMeta>,
+    /// Chats the user marked as read (persisted as a small sidecar so the
+    /// flag survives restarts without rewriting messages.jsonl).
+    read_chats: HashSet<String>,
     restarts: u64,
     next_msg_id: u64,
 }
@@ -65,6 +68,8 @@ pub struct AppState {
     pub cfg: crate::config::Config,
     pub token: String,
     pub http: reqwest::Client,
+    /// No-redirect client for outbound media fetches (SSRF-safe hops).
+    pub http_media: reqwest::Client,
     /// Running bot instance; replaced on pair/restart and logout.
     pub bot_handle: tokio::sync::Mutex<Option<BotHandle>>,
     /// Serializes session rebuilds.
@@ -78,6 +83,8 @@ pub struct AppState {
     started: Instant,
     inner: Mutex<Inner>,
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
+    /// Set after the first persist failure so we warn once, not per message.
+    persist_warned: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -87,6 +94,13 @@ impl AppState {
             .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        // Media fetches follow no automatic redirects: webhook::fetch_media
+        // re-validates each hop against loopback/link-local targets instead.
+        let http_media = reqwest::Client::builder()
+            .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let state = Self {
             mcp: cfg
                 .mcp_enabled
@@ -94,12 +108,14 @@ impl AppState {
             cfg,
             token,
             http,
+            http_media,
             bot_handle: tokio::sync::Mutex::new(None),
             restart_lock: tokio::sync::Mutex::new(()),
             manual_logout_until: std::sync::atomic::AtomicU64::new(0),
             started: Instant::now(),
             inner: Mutex::new(Inner::default()),
             events,
+            persist_warned: std::sync::atomic::AtomicBool::new(false),
         };
         state.load_persisted_messages();
         state
@@ -122,7 +138,7 @@ impl AppState {
 
     pub fn store_message(&self, mut msg: StoredMessage, media: Option<MediaMeta>) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.next_msg_id += 1;
             msg.id = inner.next_msg_id;
             if let Some(meta) = &media {
@@ -146,31 +162,82 @@ impl AppState {
     fn persist_message(&self, msg: &StoredMessage) {
         use std::io::Write;
         let path = self.cfg.data_dir.join("messages.jsonl");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            if let Ok(line) = serde_json::to_string(msg) {
-                let _ = writeln!(f, "{line}");
+        let result = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                let line = serde_json::to_string(msg)?;
+                writeln!(f, "{line}")
+            });
+        if let Err(e) = result {
+            // Warn once per process: a full /var would otherwise spam syslog
+            // per message while the in-memory ring keeps working.
+            if !self
+                .persist_warned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                log::error!(
+                    "cannot persist messages to {}: {e} (further failures silent)",
+                    path.display()
+                );
             }
         }
     }
 
-    /// Loads previously received messages back into the ring buffer.
+    fn read_chats_path(&self) -> std::path::PathBuf {
+        self.cfg.data_dir.join("read-chats.json")
+    }
+
+    /// Loads previously received messages back into the ring buffer, keeping
+    /// the *newest* `message_retention` entries, re-applies persisted
+    /// read-state, and compacts messages.jsonl down to the retained tail so
+    /// the file cannot grow without bound.
     pub fn load_persisted_messages(&self) {
         let path = self.cfg.data_dir.join("messages.jsonl");
-        let Ok(content) = std::fs::read_to_string(path) else { return };
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(content) = std::fs::read_to_string(&path) else { return };
         let mut loaded: VecDeque<StoredMessage> = content
             .lines()
             .filter_map(|l| serde_json::from_str::<StoredMessage>(l).ok())
             .collect();
-        for m in &loaded {
-            inner.next_msg_id = inner.next_msg_id.max(m.id);
+        // The file is oldest-first: drop from the front so the newest survive.
+        let retention = self.cfg.message_retention;
+        let excess = loaded.len().saturating_sub(retention);
+        loaded.drain(0..excess);
+        let read_chats: HashSet<String> = std::fs::read_to_string(self.read_chats_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for m in &mut loaded {
+            if read_chats.contains(&m.chat) {
+                m.read = true;
+            }
         }
-        loaded.truncate(self.cfg.message_retention);
-        inner.messages = loaded;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            for m in &loaded {
+                inner.next_msg_id = inner.next_msg_id.max(m.id);
+            }
+            inner.messages = loaded.clone();
+            inner.read_chats = read_chats;
+        }
+        // Compact: rewrite the store with only the retained tail (atomic
+        // tmp+rename; a torn write would just cost one bad line on next load).
+        let mut out = String::with_capacity(loaded.len() * 128);
+        for m in &loaded {
+            if let Ok(line) = serde_json::to_string(m) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 
     pub fn recent_messages(&self, chat: Option<&str>, limit: usize) -> Vec<StoredMessage> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner
             .messages
             .iter()
@@ -182,13 +249,14 @@ impl AppState {
     }
 
     pub fn set_connected(&self, connected: bool) {
-        self.inner.lock().unwrap().connected = connected;
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).connected = connected;
     }
 
     /// Marks every stored incoming message of `chat` as read. Returns the
-    /// number of messages flipped.
+    /// number of messages flipped. The chat is remembered in a sidecar file
+    /// so the read-state survives restarts.
     pub fn mark_chat_read(&self, chat: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut n = 0;
         for m in inner.messages.iter_mut() {
             if m.chat == chat && !m.from_me && !m.read {
@@ -196,12 +264,16 @@ impl AppState {
                 n += 1;
             }
         }
+        if n > 0 || inner.read_chats.insert(chat.to_string()) {
+            let raw = serde_json::to_string(&inner.read_chats).unwrap_or_else(|_| "[]".into());
+            let _ = std::fs::write(self.read_chats_path(), raw);
+        }
         n
     }
 
     /// Stored message + its (private) media metadata, by id.
     pub fn message_with_media(&self, id: u64) -> Option<(StoredMessage, MediaMeta)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let meta = inner.media.get(&id)?.clone();
         let msg = inner.messages.iter().find(|m| m.id == id)?.clone();
         Some((msg, meta))
@@ -229,7 +301,7 @@ impl AppState {
 
     pub fn set_logged_in(&self, _logged_in: bool) {
         // Logged-in state is read live from the client; pairing state resets.
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.pairing.qr_code = None;
         inner.pairing.qr_expires = None;
         inner.pairing.pair_code = None;
@@ -237,32 +309,32 @@ impl AppState {
     }
 
     pub fn set_phone(&self, phone: Option<String>) {
-        self.inner.lock().unwrap().phone = phone;
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).phone = phone;
     }
 
     pub fn set_pair_error(&self, err: String) {
-        self.inner.lock().unwrap().pairing.last_error = Some(err);
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pairing.last_error = Some(err);
     }
 
     pub fn set_qr(&self, code: String, ttl: Duration) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.pairing.qr_code = Some(code);
         inner.pairing.qr_expires = Some(Instant::now() + ttl);
     }
 
     pub fn set_pair_code(&self, code: String, ttl: Duration) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.pairing.pair_code = Some(code);
         inner.pairing.pair_code_expires = Some(Instant::now() + ttl);
     }
 
     pub fn clear_pairing(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.pairing = Pairing::default();
     }
 
     pub fn note_restart(&self) {
-        self.inner.lock().unwrap().restarts += 1;
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).restarts += 1;
     }
 
     /// The running bot's client, if a session is active.
@@ -298,7 +370,7 @@ impl AppState {
     }
 
     pub fn qr(&self) -> Option<(String, String, u64)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let expires = inner.pairing.qr_expires?;
         if expires <= now {
@@ -318,7 +390,7 @@ impl AppState {
         let restarts;
         let connected;
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             connected = inner.connected;
             qr_expires_secs = inner
                 .pairing
@@ -365,7 +437,7 @@ impl AppState {
     }
 
     fn last_pair_error(&self) -> Option<String> {
-        self.inner.lock().unwrap().pairing.last_error.clone()
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pairing.last_error.clone()
     }
 
     pub fn config_summary(&self) -> serde_json::Value {

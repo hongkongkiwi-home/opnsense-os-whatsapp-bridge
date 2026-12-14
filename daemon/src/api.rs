@@ -344,14 +344,7 @@ async fn auth(
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         })
-        .or_else(|| {
-            request.uri().query().and_then(|q| {
-                q.split('&').find_map(|pair| {
-                    let (k, v) = pair.split_once('=')?;
-                    (k == "token").then(|| v.to_string())
-                })
-            })
-        });
+        .or_else(|| token_from_query(&request, request.uri().path()));
     let Some(supplied) = supplied else {
         return unauthorized("missing api token");
     };
@@ -359,6 +352,21 @@ async fn auth(
         return unauthorized("invalid api token");
     }
     next.run(request).await
+}
+
+/// Query-string token fallback: only for the SSE endpoint, whose EventSource
+/// clients cannot set headers. Everything else must use headers so tokens do
+/// not leak into URLs, proxies and logs.
+fn token_from_query(request: &Request, path: &str) -> Option<String> {
+    if path != "/api/v1/events" {
+        return None;
+    }
+    request.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "token").then(|| v.to_string())
+        })
+    })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -602,7 +610,7 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
             Err(e) => return bad_request(format!("invalid base64 payload: {e}")),
         }
     } else if let Some(url) = body.get("url").and_then(|v| v.as_str()) {
-        match crate::webhook::fetch_media(&state.http, url, 64 * 1024 * 1024).await {
+        match crate::webhook::fetch_media(&state, url, 64 * 1024 * 1024).await {
             Ok((bytes, _)) => bytes,
             Err(e) => return bad_request(e),
         }

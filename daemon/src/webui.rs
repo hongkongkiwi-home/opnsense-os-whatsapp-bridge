@@ -394,7 +394,6 @@ function renderStatus(s) {
   const pairing = s.pairing || {};
   $('ver').textContent = 'v' + s.version;
   $('ver2').textContent = 'v' + s.version;
-  $('api-base').textContent = location.host;
   $('st-device').textContent = s.device_name || '—';
   $('st-uptime').textContent = fmtUptime(s.uptime_secs || 0);
   $('st-msgs').textContent = s.stored_messages != null ? s.stored_messages : '—';

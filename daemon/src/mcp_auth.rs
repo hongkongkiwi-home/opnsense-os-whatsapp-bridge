@@ -194,11 +194,10 @@ impl<T: for<'de> Deserialize<'de> + Default + Serialize> CachedFile<T> {
     fn load(&self) -> Arc<T> {
         let mtime = std::fs::metadata(&self.path).ok().map(|m| m.modified().ok());
         let mut cache = self.cache.lock().unwrap();
-        if let (Some(Some(mt)), Some((cached_mt, cached))) = (mtime, cache.as_ref()) {
-            if mt == *cached_mt {
+        if let (Some(Some(mt)), Some((cached_mt, cached))) = (mtime, cache.as_ref())
+            && mt == *cached_mt {
                 return cached.clone();
             }
-        }
         let parsed: T = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -243,6 +242,10 @@ impl<T: for<'de> Deserialize<'de> + Default + Serialize> CachedFile<T> {
 pub struct McpStore {
     agents: CachedFile<AgentsFile>,
     oauth: CachedFile<OAuthFile>,
+    /// Serializes read-modify-write mutations: tokio runs handlers on
+    /// multiple threads, and two overlapping admin calls would otherwise
+    /// write the credential files from stale snapshots (lost updates).
+    write_lock: Mutex<()>,
 }
 
 impl McpStore {
@@ -250,7 +253,15 @@ impl McpStore {
         Self {
             agents: CachedFile::new(data_dir.join("mcp-agents.json")),
             oauth: CachedFile::new(data_dir.join("mcp-oauth.json")),
+            write_lock: Mutex::new(()),
         }
+    }
+
+    /// Held across every mutating file operation.
+    fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Where agent credentials are persisted (for docs/log messages).
@@ -288,6 +299,7 @@ impl McpStore {
     }
 
     pub fn create_agent(&self, name: &str, scopes: &[String]) -> Result<Agent, String> {
+        let _guard = self.write_guard();
         let name = name.trim();
         if name.is_empty() || name.len() > 64 {
             return Err("agent name must be 1-64 characters".into());
@@ -320,6 +332,7 @@ impl McpStore {
     }
 
     pub fn revoke_agent(&self, name: &str) -> Result<bool, String> {
+        let _guard = self.write_guard();
         let mut file = (*self.agents.load()).clone();
         let before = file.agents.len();
         file.agents.retain(|a| a.name != name);
@@ -362,6 +375,7 @@ impl McpStore {
         client_name: &str,
         redirect_uris: &[String],
     ) -> Result<OAuthClient, String> {
+        let _guard = self.write_guard();
         if redirect_uris.is_empty() {
             return Err("redirect_uris must contain at least one URI".into());
         }
@@ -391,6 +405,7 @@ impl McpStore {
     }
 
     pub fn revoke_client(&self, client_id: &str) -> Result<bool, String> {
+        let _guard = self.write_guard();
         let mut file = (*self.oauth.load()).clone();
         let before = file.clients.len();
         file.clients.retain(|c| c.client_id != client_id);
@@ -406,6 +421,7 @@ impl McpStore {
 
     /// Parks an authorization request in the admin approval queue.
     pub fn add_pending(&self, p: PendingAuth) -> Result<(), String> {
+        let _guard = self.write_guard();
         let mut file = (*self.oauth.load()).clone();
         let now = now_unix();
         file.pending.retain(|p| p.expires_unix > now);
@@ -443,6 +459,7 @@ impl McpStore {
         request_id: &str,
         scopes_override: Option<&[String]>,
     ) -> Result<(AuthCode, String, String), String> {
+        let _guard = self.write_guard();
         let mut file = (*self.oauth.load()).clone();
         let now = now_unix();
         file.pending.retain(|p| p.expires_unix > now);
@@ -481,6 +498,7 @@ impl McpStore {
     }
 
     pub fn deny_pending(&self, request_id: &str) -> Result<bool, String> {
+        let _guard = self.write_guard();
         let mut file = (*self.oauth.load()).clone();
         let before = file.pending.len();
         file.pending.retain(|p| p.request_id != request_id);
@@ -531,6 +549,7 @@ impl McpStore {
         code_verifier: &str,
         resource: Option<&str>,
     ) -> Result<OAuthToken, String> {
+        let _guard = self.write_guard();
         let mut file = (*self.oauth.load()).clone();
         let now = now_unix();
         file.codes.retain(|c| c.expires_unix > now);
@@ -552,11 +571,10 @@ impl McpStore {
         if !pkce_s256_verify(code_verifier, &issued.code_challenge) {
             return Err("invalid_grant: PKCE verification failed".into());
         }
-        if let Some(res) = resource {
-            if res != issued.resource {
+        if let Some(res) = resource
+            && res != issued.resource {
                 return Err("invalid_grant: resource mismatch".into());
             }
-        }
         let token = Self::mint(&mut file, client_id, &issued.scope, &issued.resource);
         self.oauth.save(&file)?;
         Ok(token)
@@ -569,6 +587,7 @@ impl McpStore {
         client_id: &str,
         resource: Option<&str>,
     ) -> Result<OAuthToken, String> {
+        let _guard = self.write_guard();
         let mut file = (*self.oauth.load()).clone();
         let now = now_unix();
         let idx = file
@@ -585,11 +604,10 @@ impl McpStore {
             self.oauth.save(&file)?;
             return Err("invalid_grant: refresh token expired".into());
         }
-        if let Some(res) = resource {
-            if res != old.resource {
+        if let Some(res) = resource
+            && res != old.resource {
                 return Err("invalid_grant: resource mismatch".into());
             }
-        }
         let token = Self::mint(&mut file, client_id, &old.scope, &old.resource);
         self.oauth.save(&file)?;
         Ok(token)

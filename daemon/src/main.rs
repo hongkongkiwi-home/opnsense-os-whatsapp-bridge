@@ -29,6 +29,8 @@ fn main() {
         .format_timestamp_secs()
         .init();
     // ring TLS provider for both the transport and our reqwest-based HttpClient.
+    // Intentional (AGENTS.md): the transport crate installs ring itself.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     log::info!("whatsappbridge-daemon {} starting", state::DAEMON_VERSION);

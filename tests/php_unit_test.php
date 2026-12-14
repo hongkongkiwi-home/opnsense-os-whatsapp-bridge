@@ -39,7 +39,7 @@ foreach ($modelXml->items->children() as $name => $node) {
 }
 $expectedFields = ['enabled', 'listen_address', 'listen_port', 'data_dir', 'device_name',
                    'webhook_url', 'webhook_secret', 'allowed_cidr', 'skip_history_sync',
-                   'message_retention', 'log_level'];
+                   'message_retention', 'log_level', 'mcp_enabled', 'mcp_base_url'];
 foreach ($expectedFields as $field) {
     assertTrue(in_array($field, $modelFields, true), "model field exists: {$field}");
 }
@@ -56,6 +56,11 @@ foreach ($formXml->field as $field) {
 }
 foreach ($formFields as $field) {
     assertTrue(in_array($field, $modelFields, true), "form field exists in model: {$field}");
+}
+// Reverse check: every model field must be exposed in the form, so new
+// settings cannot land in the model without UI wiring.
+foreach ($modelFields as $field) {
+    assertTrue(in_array($field, $formFields, true), "model field exposed in form: {$field}");
 }
 
 // 3. Menu and ACL wiring.

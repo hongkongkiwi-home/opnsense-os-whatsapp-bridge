@@ -59,7 +59,7 @@ sh ../scripts/install.sh
 
 ## REST API
 
-Base URL: `http://<router-ip>:9510` — all `/api/v1/*` endpoints need `Authorization: Bearer <token>` (or `?token=` for SSE clients).
+Base URL: `http://<router-ip>:9510` — all `/api/v1/*` endpoints need `Authorization: Bearer <token>` (the `?token=` query fallback is accepted on the SSE `/api/v1/events` endpoint only, for EventSource clients that cannot set headers).
 
 | Method | Path | Description |
 | --- | --- | --- |
@@ -115,7 +115,9 @@ curl -N -H "Authorization: Bearer $TOKEN" $BASE/api/v1/events
 }
 ```
 
-Signature header: `X-WAB-Signature: sha256=<hex hmac-sha256(secret, body)>`. The secret is the configured **Webhook Secret**, falling back to the API token.
+Signature headers: `X-WAB-Signature: sha256=<hex hmac-sha256(secret, body)>` (v1, body only) and `X-WAB-Signature-V2: sha256=<hex hmac-sha256(secret, "<X-WAB-Timestamp>.<body>")>` with an `X-WAB-Timestamp` (unix seconds) header. Prefer v2 and reject timestamps older than a few minutes — v1 is replayable. The secret is the configured **Webhook Secret**, falling back to the API token (a warning is logged when the fallback is active — set a dedicated secret so receivers do not hold full API credentials).
+
+`POST /api/v1/send/media` and the MCP media tool fetch URLs with SSRF protection: http(s) only, and targets resolving to loopback, link-local or unspecified addresses (the firewall's own services) are rejected at every redirect hop (up to 3).
 
 ## MCP endpoint (AI agents)
 

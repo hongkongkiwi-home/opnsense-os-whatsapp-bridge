@@ -79,11 +79,10 @@ async fn handle_event_inner(state: &Arc<AppState>, client: &Arc<whatsapp_rust::C
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 // Only restart while the session is still unpaired.
-                if !crate::state::AppState::is_logged_in(&st).await {
-                    if let Err(e) = crate::start_bot(st.clone(), false).await {
+                if !crate::state::AppState::is_logged_in(&st).await
+                    && let Err(e) = crate::start_bot(st.clone(), false).await {
                         log::error!("auto pairing restart failed: {e}");
                     }
-                }
             });
         }
         Event::LoggedOut(logout) => {
@@ -200,10 +199,9 @@ fn describe(msg: &wa::Message) -> (String, String, Option<String>, Option<MediaM
     if let Some(text) = msg.conversation.as_deref() {
         return ("text".into(), text.to_string(), None, None);
     }
-    if let Some(ext) = msg.extended_text_message.as_option() {
-        if let Some(text) = ext.text.as_deref() {
+    if let Some(ext) = msg.extended_text_message.as_option()
+        && let Some(text) = ext.text.as_deref() {
             return ("text".into(), text.to_string(), None, None);
         }
-    }
     ("unknown".into(), String::new(), None, None)
 }

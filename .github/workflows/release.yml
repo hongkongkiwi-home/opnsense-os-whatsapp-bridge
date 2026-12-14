@@ -49,6 +49,9 @@ jobs:
       - name: Daemon unit tests
         working-directory: daemon
         run: cargo test
+      - name: Clippy (deny warnings)
+        working-directory: daemon
+        run: cargo clippy -- -D warnings
 
   build-freebsd-pkg:
     runs-on: ubuntu-latest
