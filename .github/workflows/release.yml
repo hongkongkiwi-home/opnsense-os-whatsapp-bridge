@@ -57,6 +57,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Refresh apt index (vmactions installs qemu on the runner)
+        run: sudo apt-get update
       - name: Checkout repository (SHA-256)
         run: |
           git init --object-format=sha256 .
