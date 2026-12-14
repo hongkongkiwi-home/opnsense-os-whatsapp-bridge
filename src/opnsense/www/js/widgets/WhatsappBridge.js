@@ -1,8 +1,16 @@
 /*
- * OPNsense Dashboard Widget for os-whatsapp-bridge
+ * OPNsense Dashboard Widget for os-whatsapp-bridge — setup & status only.
+ * Deliberately shows no message content; activity is a timestamp only.
  */
 
 const esc = (v) => $('<div>').text(v == null ? '' : String(v)).html();
+const relTime = (ts) => {
+    const d = Date.now() / 1000 - Number(ts);
+    if (d < 90) return 'just now';
+    if (d < 3600) return Math.round(d / 60) + ' min ago';
+    if (d < 86400) return Math.round(d / 3600) + ' h ago';
+    return Math.round(d / 86400) + ' d ago';
+};
 
 const injectStyles = () => {
     if (document.getElementById('wb-widget-styles')) return;
@@ -76,7 +84,15 @@ export default class WhatsappBridge extends BaseTableWidget {
         let cls = 'err';
         let text = this.translations.not_paired || 'Not paired';
         let dot = 'wb-w-dot err glow';
-        if (sess.logged_in && sess.socket_connected) {
+        if (data.ban) {
+            cls = 'err';
+            text = this.translations.banned || 'Banned';
+            dot = 'wb-w-dot err glow';
+        } else if (data.client_outdated) {
+            cls = 'err';
+            text = this.translations.outdated || 'Update required';
+            dot = 'wb-w-dot err glow';
+        } else if (sess.logged_in && sess.socket_connected) {
             cls = 'ok';
             text = this.translations.connected || 'Connected';
             dot = 'wb-w-dot glow';
@@ -96,15 +112,31 @@ export default class WhatsappBridge extends BaseTableWidget {
                 <span class="wb-w-meta-val">${val}</span>
             </div>`;
 
+        const up = Number(data.uptime_secs || 0);
+        const upStr = up >= 3600 ? Math.floor(up / 3600) + ' h' : Math.round(up / 60) + ' min';
+        const webhookStr = data.webhook_enabled
+            ? (this.translations.webhook_on || 'On')
+            : (this.translations.webhook_off || 'Off');
+        const lastTs = Number(data.last_message_ts || 0);
+        const lastStr = lastTs > 0 ? relTime(lastTs) : '—';
+        // When the bridge needs attention (not paired / stopped / reconnecting),
+        // the state pill links to the setup page.
+        const pill = `<span class="wb-w-pill ${cls}"><span class="${dot}"></span>${esc(text)}</span>`;
+        const stateHtml = cls === 'ok'
+            ? pill
+            : `<a href="/ui/whatsappbridge/index" style="text-decoration:none;" title="${esc(this.translations.needs_setup || 'Needs setup')}">${pill}</a>`;
+
         $root.html(`
             <div class="wb-w-top">
-                <span class="wb-w-pill ${cls}"><span class="${dot}"></span>${esc(text)}</span>
+                ${stateHtml}
                 <span class="wb-w-pill ${data.installed ? 'muted' : 'err'}">${data.installed ? 'v' + esc(data.version || '?') : esc(this.translations.not_installed || 'Not installed')}</span>
             </div>
             <div class="wb-w-meta">
                 ${meta(this.translations.phone || 'Phone', esc(sess.phone || '—'))}
-                ${meta(this.translations.uptime || 'Uptime', esc(Math.round((data.uptime_secs || 0) / 60) + ' min'))}
+                ${meta(this.translations.uptime || 'Uptime', esc(upStr))}
                 ${meta(this.translations.messages || 'Messages', esc(data.stored_messages != null ? data.stored_messages : '—'))}
+                ${meta(this.translations.last_activity || 'Last activity', esc(lastStr))}
+                ${meta(this.translations.webhook || 'Webhook', esc(webhookStr))}
             </div>
         `);
     }

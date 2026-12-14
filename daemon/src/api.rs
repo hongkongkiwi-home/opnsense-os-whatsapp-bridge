@@ -54,7 +54,13 @@ async fn media_download(
         Err(e) => return bad_request(format!("invalid media parameters: {e}")),
     };
     match client
-        .download(&params, whatsapp_rust::download::DownloadLimits::default())
+        .download(&params, whatsapp_rust::download::DownloadLimits::new(
+            // Bounded so a malicious/huge media item cannot buffer the router
+            // out of memory. 64 MiB plaintext matches the outbound fetch_media
+            // policy; the wire budget covers encryption padding overhead.
+            68 * 1024 * 1024,
+            64 * 1024 * 1024,
+        ))
         .await
     {
         Ok(bytes) => {
@@ -230,6 +236,204 @@ async fn chat_typing(State(state): State<SharedState>, Json(body): Json<Value>) 
             .into_response(),
     }
 }
+async fn message_edit(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(chat_raw) = body.get("chat").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'chat' field".into());
+    };
+    let Some(msg_id) = body.get("msg_id").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'msg_id' field".into());
+    };
+    let Some(text) = body.get("text").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'text' field".into());
+    };
+    if text.is_empty() {
+        return bad_request("text must not be empty".into());
+    }
+    let chat = match parse_target(chat_raw) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    let stored = match state.stored_message(&chat.to_string(), msg_id) {
+        Some(m) => m,
+        None => {
+            return bad_request(
+                "message not found in the session log (only messages seen by this daemon run can be edited)"
+                    .into(),
+            )
+        }
+    };
+    if !stored.from_me {
+        return bad_request("only messages sent by this device can be edited".into());
+    }
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let id = match whatsapp_rust::MessageId::new(msg_id) {
+        Ok(id) => id,
+        Err(e) => return bad_request(format!("invalid message id: {e}")),
+    };
+    let mut content = wa::Message::default();
+    content.conversation = Some(text.to_string());
+    let reference = match whatsapp_rust::MessageRef::new(&chat, id, None, true) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("message reference: {e}")),
+    };
+    match client
+        .edit_message(whatsapp_rust::EditRequest::new(reference, content))
+        .await
+    {
+        Ok(res) => {
+            Json(json!({"ok": true, "message_id": res.message_id.to_string(), "to": res.to.to_string()}))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("edit failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+async fn message_forward(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(to_raw) = body.get("to").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'to' field".into());
+    };
+    let Some(chat_raw) = body.get("chat").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'chat' field (chat the original message belongs to)".into());
+    };
+    let Some(msg_id) = body.get("msg_id").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'msg_id' field".into());
+    };
+    let to = match parse_target(to_raw) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    let chat = match parse_target(chat_raw) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    if state.stored_message(&chat.to_string(), msg_id).is_none() {
+        return bad_request(
+            "message not found in the session log (forwards only cover messages seen by this daemon run)"
+                .into(),
+        );
+    }
+    let Some(raw) = state.raw_message(msg_id) else {
+        return bad_request("original message payload is no longer available".into());
+    };
+    let content = match {
+        use whatsapp_rust::waproto::protobuf::Message as _;
+        whatsapp_rust::waproto::whatsapp::Message::decode(&mut &raw[..])
+    } {
+        Ok(m) => m,
+        Err(e) => return bad_request(format!("stored payload unreadable: {e}")),
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.forward_message(to, &content).await {
+        Ok(res) => {
+            Json(json!({"ok": true, "message_id": res.message_id.to_string(), "to": res.to.to_string()}))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("forward failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+async fn contacts_check(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(users) = parse_user_list(&body) else {
+        return bad_request("missing 'users' field (array of phone numbers or jids)".into());
+    };
+    let jids: Vec<whatsapp_rust::Jid> = match users.iter().map(|u| parse_target(u)).collect() {
+        Ok(v) => v,
+        Err(e) => return bad_request(e),
+    };
+    if jids.is_empty() || jids.len() > 200 {
+        return bad_request("users must contain 1..200 entries".into());
+    }
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.contacts().is_on_whatsapp(&jids).await {
+        Ok(list) => {
+            let items: Vec<Value> = list
+                .iter()
+                .map(|r| {
+                    json!({
+                        "jid": r.jid.to_string(),
+                        "registered": r.is_registered,
+                        "business": r.is_business,
+                        "verified_name": r.verified_name.as_ref()
+                            .and_then(|v| v.name.clone()),
+                    })
+                })
+                .collect();
+            Json(json!({"ok": true, "users": items})).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("contacts query failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+async fn contacts_info(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(users) = parse_user_list(&body) else {
+        return bad_request("missing 'users' field (array of phone numbers or jids)".into());
+    };
+    let jids: Vec<whatsapp_rust::Jid> = match users.iter().map(|u| parse_target(u)).collect() {
+        Ok(v) => v,
+        Err(e) => return bad_request(e),
+    };
+    if jids.is_empty() || jids.len() > 100 {
+        return bad_request("users must contain 1..100 entries".into());
+    }
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.contacts().get_user_info(&jids).await {
+        Ok(map) => {
+            let items: Vec<Value> = map
+                .iter()
+                .map(|(jid, info)| {
+                    json!({
+                        "jid": jid.to_string(),
+                        "status": info.status,
+                        "picture_id": info.picture_id,
+                        "business": info.is_business,
+                        "verified_name": info.verified_name.as_ref()
+                            .and_then(|v| v.name.clone()),
+                    })
+                })
+                .collect();
+            Json(json!({"ok": true, "users": items})).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("contacts query failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+/// Accepts `{"users": [...]}` (array) or `{"user": "..."}` (single).
+fn parse_user_list(body: &Value) -> Option<Vec<String>> {
+    if let Some(arr) = body.get("users").and_then(|v| v.as_array()) {
+        let users: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        return Some(users);
+    }
+    body.get("user")
+        .and_then(|v| v.as_str())
+        .map(|s| vec![s.to_string()])
+}
 
 async fn groups(State(state): State<SharedState>) -> Response {
     let client = match require_client(&state).await {
@@ -257,6 +461,244 @@ async fn groups(State(state): State<SharedState>) -> Response {
             .into_response(),
     }
 }
+async fn groups_create(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(subject) = body.get("subject").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'subject' field".into());
+    };
+    let members: Vec<whatsapp_rust::Jid> = match body
+        .get("members")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(parse_target)
+                .collect::<Vec<Result<whatsapp_rust::Jid, String>>>()
+        }) {
+        Some(list) => match list.into_iter().collect::<Result<Vec<_>, String>>() {
+            Ok(v) => v,
+            Err(e) => return bad_request(e),
+        },
+        None => Vec::new(),
+    };
+    if members.len() > 1024 {
+        return bad_request("members must contain at most 1024 entries".into());
+    }
+    let mut options = whatsapp_rust::wacore::iq::groups::GroupCreateOptions::new(subject);
+    options.participants = members
+        .into_iter()
+        .map(whatsapp_rust::GroupParticipantOptions::new)
+        .collect();
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.groups().create_group(options).await {
+        Ok(result) => Json(json!({
+            "ok": true,
+            "jid": result.metadata.id.to_string(),
+            "subject": result.metadata.subject,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("group creation failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+async fn groups_info(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(jid) = parse_group_jid(&body) else {
+        return bad_request("missing 'jid' field (group jid)".into());
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.groups().fetch_metadata(&jid).await {
+        Ok(meta) => {
+            let participants: Vec<Value> = meta
+                .participants
+                .iter()
+                .map(|p| {
+                    json!({
+                        "jid": p.jid.to_string(),
+                        "admin": p.participant_type,
+                    })
+                })
+                .collect();
+            Json(json!({
+                "ok": true,
+                "jid": meta.id.to_string(),
+                "subject": meta.subject,
+                "description": meta.description,
+                "announce": meta.is_announcement,
+                "locked": meta.is_locked,
+                "ephemeral_secs": meta.ephemeral.as_ref().and_then(|e| e.expiration),
+                "membership_approval": meta.membership_approval,
+                "participants": participants,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("group metadata failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+async fn groups_update(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(jid) = parse_group_jid(&body) else {
+        return bad_request("missing 'jid' field (group jid)".into());
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let mut applied: Vec<String> = Vec::new();
+    macro_rules! step {
+        ($name:expr, $fut:expr) => {
+            match $fut.await {
+                Ok(()) => applied.push($name.to_string()),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"ok": false, "applied": applied, "error": format!("{} failed: {e}", $name)})),
+                    )
+                        .into_response()
+                }
+            }
+        };
+    }
+    if let Some(subject) = body.get("subject").and_then(|v| v.as_str()) {
+        let s = match whatsapp_rust::GroupSubject::new(subject) {
+            Ok(s) => s,
+            Err(e) => return bad_request(format!("invalid subject: {e}")),
+        };
+        step!("subject", client.groups().set_subject(jid.clone(), s));
+    }
+    if let Some(desc) = body.get("description") {
+        let desc = match desc.as_str().map(str::trim) {
+            Some("") | None => None,
+            Some(text) => match whatsapp_rust::GroupDescription::new(text) {
+                Ok(d) => Some(d),
+                Err(e) => return bad_request(format!("invalid description: {e}")),
+            },
+        };
+        step!(
+            "description",
+            client.groups().set_description(
+                jid.clone(),
+                desc,
+                whatsapp_rust::PreviousDescription::Resolve,
+            )
+        );
+    }
+    if let Some(announce) = body.get("announce").and_then(|v| v.as_bool()) {
+        step!("announce", client.groups().set_announce(jid.clone(), announce));
+    }
+    if let Some(locked) = body.get("locked").and_then(|v| v.as_bool()) {
+        step!("locked", client.groups().set_locked(jid.clone(), locked));
+    }
+    if let Some(secs) = body.get("ephemeral_secs").and_then(|v| v.as_u64()) {
+        step!(
+            "ephemeral",
+            client
+                .groups()
+                .set_ephemeral(jid.clone(), secs.min(u32::MAX as u64) as u32)
+        );
+    }
+    if applied.is_empty() {
+        return bad_request("nothing to update: provide subject/description/announce/locked/ephemeral_secs".into());
+    }
+    Json(json!({"ok": true, "applied": applied})).into_response()
+}
+async fn groups_participants(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(jid) = parse_group_jid(&body) else {
+        return bad_request("missing 'jid' field (group jid)".into());
+    };
+    let action = body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("add")
+        .to_ascii_lowercase();
+    let members: Vec<whatsapp_rust::Jid> = match body
+        .get("members")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(parse_target)
+                .collect::<Vec<Result<whatsapp_rust::Jid, String>>>()
+        }) {
+        Some(list) => match list.into_iter().collect::<Result<Vec<_>, String>>() {
+            Ok(v) => v,
+            Err(e) => return bad_request(e),
+        },
+        None => Vec::new(),
+    };
+    if members.is_empty() {
+        return bad_request("missing 'members' field (array of phone numbers or jids)".into());
+    }
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let outcome = match action.as_str() {
+        "add" => client.groups().add_participants(jid.clone(), &members).await,
+        "remove" => client.groups().remove_participants(jid.clone(), &members).await,
+        "promote" => client.groups().promote_participants(jid.clone(), &members).await,
+        "demote" => client.groups().demote_participants(jid.clone(), &members).await,
+        other => {
+            return bad_request(format!(
+                "unsupported action '{other}' (add|remove|promote|demote)"
+            ))
+        }
+    };
+    match outcome {
+        Ok(responses) => {
+            let items: Vec<Value> = responses
+                .iter()
+                .map(|r| {
+                    json!({
+                        "jid": r.jid.to_string(),
+                        "ok": r.is_ok(),
+                        "error": r.error,
+                    })
+                })
+                .collect();
+            Json(json!({"ok": true, "action": action, "results": items})).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("participant update failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+async fn groups_invite(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(jid) = parse_group_jid(&body) else {
+        return bad_request("missing 'jid' field (group jid)".into());
+    };
+    let reset = body.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.groups().get_invite_link(jid.clone(), reset).await {
+        Ok(link) => Json(json!({"ok": true, "invite_link": link, "reset": reset})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("invite link failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+fn parse_group_jid(body: &Value) -> Option<whatsapp_rust::Jid> {
+    body.get("jid")
+        .and_then(|v| v.as_str())
+        .and_then(|raw| parse_target(raw).ok())
+        .filter(|j| j.server == whatsapp_rust::Server::Group)
+}
 
 
 
@@ -276,9 +718,18 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/send/media", post(send_media))
         .route("/api/v1/send/reaction", post(send_reaction))
         .route("/api/v1/message/revoke", post(revoke_message))
+        .route("/api/v1/message/edit", post(message_edit))
+        .route("/api/v1/message/forward", post(message_forward))
         .route("/api/v1/chat/read", post(chat_read))
         .route("/api/v1/chat/typing", post(chat_typing))
         .route("/api/v1/groups", get(groups))
+        .route("/api/v1/groups/create", post(groups_create))
+        .route("/api/v1/groups/info", post(groups_info))
+        .route("/api/v1/groups/update", post(groups_update))
+        .route("/api/v1/groups/participants", post(groups_participants))
+        .route("/api/v1/groups/invite", post(groups_invite))
+        .route("/api/v1/contacts/check", post(contacts_check))
+        .route("/api/v1/contacts/info", post(contacts_info))
         .route("/api/v1/media", get(media_download))
         .route("/api/v1/messages", get(messages))
         .route("/api/v1/events", get(events))
@@ -615,6 +1066,11 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
         .get("mime")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    // Duration hint for audio/video/voice notes (seconds).
+    let duration_secs = body
+        .get("duration")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(u32::MAX as u64) as u32);
 
     let bytes: Vec<u8> = if let Some(b64) = body.get("b64").and_then(|v| v.as_str()) {
         let stripped = b64.split(',').next_back().unwrap_or(b64);
@@ -641,12 +1097,12 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
     let media_type = match media_kind.as_str() {
         "image" => whatsapp_rust::wacore::download::MediaType::Image,
         "video" => whatsapp_rust::wacore::download::MediaType::Video,
-        "audio" => whatsapp_rust::wacore::download::MediaType::Audio,
+        "audio" | "voice" => whatsapp_rust::wacore::download::MediaType::Audio,
         "document" => whatsapp_rust::wacore::download::MediaType::Document,
         "sticker" => whatsapp_rust::wacore::download::MediaType::Sticker,
         other => {
             return bad_request(format!(
-                "unsupported media type '{other}' (image|video|audio|document|sticker)"
+                "unsupported media type '{other}' (image|video|audio|voice|document|sticker)"
             ))
         }
     };
@@ -681,11 +1137,20 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
             let mut opts = whatsapp_rust::media::VideoOptions::default();
             opts.caption = caption;
             opts.mimetype = mime_override;
+            if let Some(d) = duration_secs {
+                opts.duration_seconds = Some(d);
+            }
             whatsapp_rust::media::video_message(upload, opts)
         }
-        "audio" => {
+        "audio" | "voice" => {
             let mut opts = whatsapp_rust::media::AudioOptions::default();
             opts.mimetype = mime_override;
+            if media_kind == "voice" {
+                opts.ptt = Some(true);
+            }
+            if let Some(d) = duration_secs {
+                opts.duration_seconds = Some(d);
+            }
             whatsapp_rust::media::audio_message(upload, opts)
         }
         "document" => {

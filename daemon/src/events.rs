@@ -100,6 +100,114 @@ async fn handle_event_inner(state: &Arc<AppState>, client: &Arc<whatsapp_rust::C
             state.broadcast(serde_json::json!({"event": "logged_out"}));
             schedule_recovery(state, "session replaced");
         }
+        Event::UndecryptableMessage(undecryptable) => {
+            // Never carries content, so the notification is privacy-safe. It
+            // exists so "the bridge received something" does not silently lie.
+            let info = &undecryptable.info;
+            log::warn!(
+                "undecryptable message {} in {} (unavailable={} mode={:?})",
+                info.id,
+                info.source.chat,
+                undecryptable.is_unavailable,
+                undecryptable.decrypt_fail_mode
+            );
+            let payload = serde_json::json!({
+                "event": "undecryptable",
+                "chat": info.source.chat.to_string(),
+                "sender": info.source.sender.to_string(),
+                "msg_id": info.id,
+                "unavailable": undecryptable.is_unavailable,
+            });
+            state.broadcast(payload.clone());
+            crate::webhook::dispatch(state, &payload);
+        }
+        Event::TemporaryBan(ban) => {
+            log::error!(
+                "server temporary ban: {:?} for {}s{}",
+                ban.code,
+                ban.expire.as_secs(),
+                ban.message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
+            );
+            state.set_ban(
+                format!("{:?}", ban.code),
+                ban.expire.as_secs(),
+                ban.message.clone(),
+                ban.url.clone(),
+            );
+            let payload = serde_json::json!({
+                "event": "temporary_ban",
+                "code": ban.code,
+                "expire_secs": ban.expire.as_secs(),
+                "message": ban.message,
+                "url": ban.url,
+            });
+            state.broadcast(payload.clone());
+            crate::webhook::dispatch(state, &payload);
+        }
+        Event::ClientExpirationChanged(expiration) => {
+            log::error!(
+                "client expiration deadline changed: expires_at={:?} version={:?} withdrawn={}",
+                expiration.expires_at,
+                expiration.version,
+                expiration.withdrawn
+            );
+            state.set_client_expiration(expiration.expires_at);
+            let payload = serde_json::json!({
+                "event": "client_expiration_changed",
+                "expires_at": expiration.expires_at,
+                "version": format!("{}.{}.{}", expiration.version.0, expiration.version.1, expiration.version.2),
+                "withdrawn": expiration.withdrawn,
+            });
+            state.broadcast(payload.clone());
+            crate::webhook::dispatch(state, &payload);
+        }
+        Event::ClientOutdated(_) => {
+            log::error!("server rejected this build as outdated; update the daemon");
+            state.set_client_outdated(true);
+            let payload = serde_json::json!({"event": "client_outdated"});
+            state.broadcast(payload.clone());
+            crate::webhook::dispatch(state, &payload);
+        }
+        Event::QrScannedWithoutMultidevice(_) => {
+            let msg = "phone scanned the QR but multi-device is disabled; enable WhatsApp > Linked devices and rescan".to_string();
+            log::warn!("{msg}");
+            state.set_pair_error(msg.clone());
+            state.broadcast(serde_json::json!({"event": "pair_error", "error": msg}));
+        }
+        Event::PairingCodeRefresh(refresh) => {
+            // The library retires the outstanding pair-code flow on this
+            // notification: the consumer must request a replacement code.
+            log::warn!("pairing code refreshed by server (force_manual={})", refresh.force_manual);
+            state.clear_pairing();
+            let msg = "pairing code was replaced by the server; request a new code".to_string();
+            state.set_pair_error(msg.clone());
+            let payload = serde_json::json!({
+                "event": "pairing_code_refresh",
+                "force_manual": refresh.force_manual,
+                "error": msg,
+            });
+            state.broadcast(payload.clone());
+            crate::webhook::dispatch(state, &payload);
+        }
+        Event::Receipt(receipt) => {
+            let ids: Vec<String> = receipt
+                .message_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect();
+            let chat = receipt.source.chat.to_string();
+            if receipt.r#type == whatsapp_rust::wacore::types::presence::ReceiptType::Read {
+                state.mark_receipts_read(&chat, &ids);
+            }
+            let payload = serde_json::json!({
+                "event": "receipt",
+                "chat": chat,
+                "receipt_type": receipt.r#type,
+                "message_ids": ids,
+            });
+            state.broadcast(payload.clone());
+            crate::webhook::dispatch(state, &payload);
+        }
         Event::Messages(batch) => {
             for inbound in batch.iter() {
                 ingest_message(state, inbound);
@@ -131,7 +239,10 @@ fn schedule_recovery(state: &Arc<AppState>, reason: &str) {
     });
 }
 
-fn ingest_message(state: &AppState, inbound: &whatsapp_rust::wacore::types::events::InboundMessage) {
+fn ingest_message(
+    state: &std::sync::Arc<AppState>,
+    inbound: &whatsapp_rust::wacore::types::events::InboundMessage,
+) {
     let info = &inbound.info;
     let msg = &inbound.message;
     let (kind, text, mime, media) = describe(msg);
@@ -152,6 +263,12 @@ fn ingest_message(state: &AppState, inbound: &whatsapp_rust::wacore::types::even
         has_media: media.is_some(),
     };
     log::debug!("message {} in {} ({})", stored.msg_id, stored.chat, stored.kind);
+    // Keep the raw payload for session-bound forwarding (bounded, never
+    // persisted). Skip protocol/unknown: they are not forwardable content.
+    if kind != "protocol" && kind != "unknown" {
+        use whatsapp_rust::waproto::protobuf::Message as _;
+        state.store_raw_message(&stored.msg_id, msg.encode_to_vec());
+    }
     state.store_message(stored.clone(), media);
     state.broadcast(serde_json::json!({"event": "message", "data": stored}));
     crate::webhook::dispatch(state, &serde_json::json!({
@@ -195,6 +312,105 @@ fn describe(msg: &wa::Message) -> (String, String, Option<String>, Option<MediaM
     if let Some(sticker) = msg.sticker_message.as_option() {
         return ("sticker".into(), String::new(), sticker.mimetype.clone(),
                 meta("sticker", &sticker.url, &sticker.direct_path, &sticker.media_key, &sticker.file_sha256, &sticker.file_enc_sha256, sticker.file_length));
+    }
+    // Envelope wrappers (view-once, ephemeral, caption-carrying forwards):
+    // the content lives in the nested message, so classify that instead. The
+    // library does not unwrap these before dispatch.
+    for wrapper in [
+        &msg.view_once_message,
+        &msg.view_once_message_v2,
+        &msg.view_once_message_v2_extension,
+        &msg.ephemeral_message,
+        &msg.document_with_caption_message,
+    ] {
+        if let Some(inner) = wrapper.as_option().and_then(|w| w.message.as_option()) {
+            return describe(inner);
+        }
+    }
+    if let Some(reaction) = msg.reaction_message.as_option() {
+        return ("reaction".into(), reaction.text.clone().unwrap_or_default(), None, None);
+    }
+    if let Some(protocol) = msg.protocol_message.as_option()
+        && protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
+    {
+        // text = id of the message that was revoked (metadata, not content).
+        let target = protocol
+            .key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .unwrap_or_default();
+        return ("revoke".into(), target, None, None);
+    }
+    if let Some(loc) = msg.location_message.as_option() {
+        let kind = if loc.is_live == Some(true) { "live_location" } else { "location" };
+        let text = if !loc.name.as_deref().unwrap_or_default().is_empty() {
+            loc.name.clone().unwrap_or_default()
+        } else {
+            format!("{:.5},{:.5}", loc.degrees_latitude.unwrap_or(0.0), loc.degrees_longitude.unwrap_or(0.0))
+        };
+        return (kind.into(), text, None, None);
+    }
+    if let Some(contact) = msg.contact_message.as_option() {
+        return ("contact".into(), contact.display_name.clone().unwrap_or_default(), None, None);
+    }
+    if let Some(contacts) = msg.contacts_array_message.as_option() {
+        return ("contact".into(), contacts.display_name.clone().unwrap_or_default(), None, None);
+    }
+    for poll in [
+        &msg.poll_creation_message,
+        &msg.poll_creation_message_v2,
+        &msg.poll_creation_message_v3,
+    ] {
+        if let Some(poll) = poll.as_option() {
+            return ("poll".into(), poll.name.clone().unwrap_or_default(), None, None);
+        }
+    }
+    if msg.poll_creation_message_v4.is_set()
+        || msg.poll_creation_message_v5.is_set()
+        || msg.poll_creation_message_v6.is_set()
+    {
+        return ("poll".into(), String::new(), None, None);
+    }
+    if let Some(album) = msg.album_message.as_option() {
+        let images = album.expected_image_count.unwrap_or(0);
+        let videos = album.expected_video_count.unwrap_or(0);
+        return ("album".into(), format!("album ({images} images, {videos} videos)"), None, None);
+    }
+    if let Some(invite) = msg.group_invite_message.as_option() {
+        return ("group_invite".into(), invite.group_name.clone().unwrap_or_default(), None, None);
+    }
+    if let Some(order) = msg.order_message.as_option() {
+        let text = if !order.order_title.as_deref().unwrap_or_default().is_empty() {
+            order.order_title.clone().unwrap_or_default()
+        } else {
+            order.message.clone().unwrap_or_default()
+        };
+        return ("order".into(), text, None, None);
+    }
+    if let Some(tpl) = msg.template_message.as_option() {
+        // Best-effort visible text; structure/buttons are not captured.
+        let text = tpl
+            .hydrated_template
+            .as_option()
+            .and_then(|h| h.hydrated_content_text.clone())
+            .unwrap_or_default();
+        return ("template".into(), text, None, None);
+    }
+    if let Some(list) = msg.list_message.as_option() {
+        let text = if !list.title.as_deref().unwrap_or_default().is_empty() {
+            list.title.clone().unwrap_or_default()
+        } else {
+            list.description.clone().unwrap_or_default()
+        };
+        return ("list".into(), text, None, None);
+    }
+    if let Some(interactive) = msg.interactive_message.as_option() {
+        let text = interactive
+            .body
+            .as_option()
+            .and_then(|b| b.text.clone())
+            .unwrap_or_default();
+        return ("interactive".into(), text, None, None);
     }
     if let Some(text) = msg.conversation.as_deref() {
         return ("text".into(), text.to_string(), None, None);

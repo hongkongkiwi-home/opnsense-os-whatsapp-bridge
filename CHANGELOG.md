@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- Message edit and forward: `POST /api/v1/message/edit` (own messages) and `/api/v1/message/forward` (session-bound raw payloads, bounded ring).
+- Group administration: `/api/v1/groups/create|info|update|participants|invite` plus MCP admin tools `whatsapp_create_group`, `whatsapp_group_participants`.
+- Recipient validation: `POST /api/v1/contacts/check` (registered / business name) and `/api/v1/contacts/info` (about/status, picture, business) plus MCP read tool `whatsapp_check_contact`.
+- Voice notes: `type: "voice"` (push-to-talk) and an optional `duration` field on `/api/v1/send/media` (audio/video).
+- Inbound coverage: reactions, message revocations, locations, live locations, contacts, polls, albums, group invites, orders and template/list/interactive messages are now stored, broadcast and webhooked (text-only metadata for structured kinds); view-once/ephemeral wrappers are unwrapped.
+- New webhook/SSE events: `receipt` (flips stored `read` flags on read receipts), `undecryptable`, `temporary_ban`, `client_expiration_changed`, `client_outdated`, `pairing_code_refresh`.
+- `/api/v1/status` now reports `last_message_ts`, `ban`, `client_expires_at`, `client_outdated` and `webhook_last_error`; the dashboard widget shows banned/outdated states.
+- Webhook deliveries retry 3 times with backoff; last failure is surfaced in status.
+
+### Changed
+- Media download (`GET /api/v1/media`) is now bounded at 64 MiB plaintext (68 MiB wire) via the library's streaming download path; the bundled HTTP client implements async streaming.
+- Pairing-code refreshes and QR scans without multi-device now surface actionable errors instead of silent expiry.
+- Device presence is set unavailable on graceful stop/reconfigure.
+
+### Fixed
+- Server ban / outdated-build / expiration events were silently ignored (`_ => {}`).
+- README REST reference was missing 5 endpoints.
+
+## [1.2.2] - 2026-12-15
+
+### Changed
+- Dashboard widget is setup/status oriented only: no message content is exposed on the dashboard. Shows pairing/connection state (linked to the setup page when attention is needed), phone, uptime, stored-message count, webhook state, and a content-free last-activity timestamp.
+- Daemon status (`/api/v1/status`) now includes `last_message_ts` (timestamp of the newest stored message) for dashboards.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

@@ -16,6 +16,13 @@
             <phone>Phone</phone>
             <uptime>Uptime</uptime>
             <messages>Messages</messages>
+            <webhook>Webhook</webhook>
+            <webhook_on>On</webhook_on>
+            <webhook_off>Off</webhook_off>
+            <last_activity>Last activity</last_activity>
+            <needs_setup>Needs setup</needs_setup>
+            <banned>Banned by WhatsApp</banned>
+            <outdated>Update required</outdated>
         </translations>
     </whatsappbridge>
 </metadata>

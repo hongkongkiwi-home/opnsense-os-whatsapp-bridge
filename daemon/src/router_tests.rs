@@ -191,8 +191,9 @@ async fn initialize_negotiates_and_tools_match_scopes() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 3, "read tools: {tools:?}");
+    assert_eq!(tools.len(), 4, "read tools: {tools:?}");
     assert!(tools.contains(&"whatsapp_status"));
+    assert!(tools.contains(&"whatsapp_check_contact"));
     assert!(!tools.iter().any(|t| t.contains("send") || t.contains("pair") || *t == "whatsapp_logout"));
 
     // Send tool with read scope: denied as a tool-level error.
@@ -230,7 +231,7 @@ async fn initialize_negotiates_and_tools_match_scopes() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 8, "read+send tools: {tools:?}");
+    assert_eq!(tools.len(), 10, "read+send tools: {tools:?}");
     assert!(!tools.iter().any(|t| t.contains("pair") || *t == "whatsapp_logout" || *t == "whatsapp_revoke_message"));
 }
 
@@ -363,7 +364,7 @@ async fn oauth_flow_end_to_end_over_http() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(&mut resp).await;
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 10);
 
     // 7. Audience binding: same token against another Host is rejected.
     let mut evil = request(

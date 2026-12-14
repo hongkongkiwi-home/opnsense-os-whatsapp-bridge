@@ -143,6 +143,14 @@ async fn start_bot(state: Arc<AppState>, wipe_session: bool) -> Result<(), Strin
 async fn stop_current_bot(state: &Arc<AppState>) {
     let handle = state.bot_handle.lock().await.take();
     if let Some(handle) = handle {
+        let client = handle.client();
+        if client.is_logged_in() {
+            // Best-effort presence cleanup so the phone does not show this
+            // device as online while the daemon is stopped or restarting.
+            if let Err(e) = client.presence().set_unavailable().await {
+                log::debug!("presence set_unavailable failed: {e}");
+            }
+        }
         log::info!("stopping previous bot instance");
         let _ = handle.shutdown().await;
     }

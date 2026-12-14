@@ -481,6 +481,54 @@ fn tool_defs() -> Vec<ToolDef> {
             destructive: true,
         },
         ToolDef {
+            name: "whatsapp_edit_message",
+            scope: "send",
+            description: "Edit the text of a message previously sent by this device (chat + msg_id).",
+            schema: str_schema(&[
+                ("chat", "chat jid or phone the message belongs to", true),
+                ("msg_id", "WhatsApp message id of the original message", true),
+                ("text", "replacement message body", true),
+            ]),
+            read_only: false,
+            destructive: false,
+        },
+        ToolDef {
+            name: "whatsapp_check_contact",
+            scope: "read",
+            description: "Check whether phone numbers/JIDs are registered on WhatsApp (and business names).",
+            schema: str_schema(&[(
+                "users",
+                "comma-separated phone numbers or jids to check",
+                true,
+            )]),
+            read_only: true,
+            destructive: false,
+        },
+        ToolDef {
+            name: "whatsapp_create_group",
+            scope: "admin",
+            description: "Create a WhatsApp group with the given subject and initial members (admin scope).",
+            schema: {
+                let mut s = str_schema(&[("subject", "group subject", true)]);
+                add_prop(&mut s, "members", json!({"type": "string", "description": "comma-separated member phone numbers or jids"}));
+                s
+            },
+            read_only: false,
+            destructive: false,
+        },
+        ToolDef {
+            name: "whatsapp_group_participants",
+            scope: "admin",
+            description: "Add, remove, promote or demote participants of a group (admin scope).",
+            schema: str_schema(&[
+                ("jid", "group jid", true),
+                ("action", "add|remove|promote|demote (default add)", true),
+                ("members", "comma-separated member phone numbers or jids", true),
+            ]),
+            read_only: false,
+            destructive: true,
+        },
+        ToolDef {
             name: "whatsapp_pair_start",
             scope: "admin",
             description:
@@ -638,6 +686,114 @@ async fn execute_tool(
                 .await
                 .map(|r| json!({"ok": true, "message_id": r.message_id.to_string()}))
                 .map_err(|e| format!("revoke failed: {e}"))
+        }
+        "whatsapp_edit_message" => {
+            let chat = parse_target(s("chat").ok_or("missing 'chat' argument")?)?;
+            let msg_id = s("msg_id").ok_or("missing 'msg_id' argument")?;
+            let text = s("text").ok_or("missing 'text' argument")?;
+            if text.is_empty() {
+                return Err("text must not be empty".into());
+            }
+            let stored = state
+                .stored_message(&chat.to_string(), msg_id)
+                .ok_or("message not found in the session log")?;
+            if !stored.from_me {
+                return Err("only messages sent by this device can be edited".into());
+            }
+            let client = require_client(state).await?;
+            let reference = message_ref(&chat, msg_id, None, true)?;
+            let mut content = whatsapp_rust::waproto::whatsapp::Message::default();
+            content.conversation = Some(text.to_string());
+            client
+                .edit_message(whatsapp_rust::EditRequest::new(reference, content))
+                .await
+                .map(|r| json!({"ok": true, "message_id": r.message_id.to_string()}))
+                .map_err(|e| format!("edit failed: {e}"))
+        }
+        "whatsapp_check_contact" => {
+            let raw = s("users").ok_or("missing 'users' argument")?;
+            let jids = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(parse_target)
+                .collect::<Result<Vec<whatsapp_rust::Jid>, String>>()?;
+            if jids.is_empty() || jids.len() > 200 {
+                return Err("users must contain 1..200 entries".into());
+            }
+            let client = require_client(state).await?;
+            client
+                .contacts()
+                .is_on_whatsapp(&jids)
+                .await
+                .map(|list| {
+                    json!({"ok": true, "users": list.iter().map(|r| json!({
+                        "jid": r.jid.to_string(),
+                        "registered": r.is_registered,
+                        "business": r.is_business,
+                        "verified_name": r.verified_name.as_ref()
+                            .and_then(|v| v.name.clone()),
+                    })).collect::<Vec<_>>()})
+                })
+                .map_err(|e| format!("contacts query failed: {e}"))
+        }
+        "whatsapp_create_group" => {
+            let subject = s("subject").ok_or("missing 'subject' argument")?;
+            let members = match s("members") {
+                Some(raw) => raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(parse_target)
+                    .collect::<Result<Vec<whatsapp_rust::Jid>, String>>()?,
+                None => Vec::new(),
+            };
+            let mut options = whatsapp_rust::wacore::iq::groups::GroupCreateOptions::new(subject);
+            options.participants = members
+                .into_iter()
+                .map(whatsapp_rust::GroupParticipantOptions::new)
+                .collect();
+            let client = require_client(state).await?;
+            client
+                .groups()
+                .create_group(options)
+                .await
+                .map(|r| json!({"ok": true, "jid": r.metadata.id.to_string()}))
+                .map_err(|e| format!("group creation failed: {e}"))
+        }
+        "whatsapp_group_participants" => {
+            let jid = parse_target(s("jid").ok_or("missing 'jid' argument")?)?;
+            if jid.server != whatsapp_rust::Server::Group {
+                return Err("jid must be a group jid".into());
+            }
+            let action = s("action").unwrap_or("add").to_ascii_lowercase();
+            let raw = s("members").ok_or("missing 'members' argument")?;
+            let members = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(parse_target)
+                .collect::<Result<Vec<whatsapp_rust::Jid>, String>>()?;
+            if members.is_empty() {
+                return Err("missing 'members' argument".into());
+            }
+            let client = require_client(state).await?;
+            let outcome = match action.as_str() {
+                "add" => client.groups().add_participants(jid.clone(), &members).await,
+                "remove" => client.groups().remove_participants(jid.clone(), &members).await,
+                "promote" => client.groups().promote_participants(jid.clone(), &members).await,
+                "demote" => client.groups().demote_participants(jid.clone(), &members).await,
+                other => return Err(format!("unsupported action '{other}' (add|remove|promote|demote)")),
+            };
+            outcome
+                .map(|responses| {
+                    json!({"ok": true, "action": action, "results": responses.iter().map(|r| json!({
+                        "jid": r.jid.to_string(),
+                        "ok": r.is_ok(),
+                        "error": r.error,
+                    })).collect::<Vec<_>>()})
+                })
+                .map_err(|e| format!("participant update failed: {e}"))
         }
         "whatsapp_pair_start" => {
             if state.is_logged_in().await {

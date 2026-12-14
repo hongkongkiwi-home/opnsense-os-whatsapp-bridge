@@ -30,7 +30,7 @@ pub fn init(state: Arc<AppState>) {
     }
 }
 
-pub fn dispatch(state: &AppState, payload: &serde_json::Value) {
+pub fn dispatch(state: &std::sync::Arc<AppState>, payload: &serde_json::Value) {
     let Some(url) = state.cfg.webhook_url.clone() else {
         return;
     };
@@ -40,6 +40,7 @@ pub fn dispatch(state: &AppState, payload: &serde_json::Value) {
         .webhook_secret
         .clone()
         .unwrap_or_else(|| state.token.clone());
+    let state = state.clone();
     let body = payload.to_string();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -54,24 +55,42 @@ pub fn dispatch(state: &AppState, payload: &serde_json::Value) {
     signed_v2.extend_from_slice(body.as_bytes());
     let signature_v2 = sign(&secret, &signed_v2);
     tokio::spawn(async move {
-        let result = client
-            .post(&url)
-            .timeout(Duration::from_secs(10))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", "whatsappbridge-daemon")
-            .header("X-WAB-Signature", format!("sha256={signature}"))
-            .header("X-WAB-Timestamp", &ts)
-            .header("X-WAB-Signature-V2", format!("sha256={signature_v2}"))
-            .body(body)
-            .send()
-            .await;
-        match result {
-            Ok(resp) if !resp.status().is_success() => {
-                log::warn!("webhook delivery got HTTP {}", resp.status());
+        // Bounded retry: three attempts with backoff, then give up (the event
+        // is logged; receivers should treat the webhook as at-least-once per
+        // delivery attempt, but this is not a durable queue).
+        const ATTEMPTS: u32 = 3;
+        let mut last_error: Option<String> = None;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
             }
-            Ok(_) => {}
-            Err(e) => log::warn!("webhook delivery failed: {e}"),
+            let result = client
+                .post(&url)
+                .timeout(Duration::from_secs(10))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "whatsappbridge-daemon")
+                .header("X-WAB-Signature", format!("sha256={signature}"))
+                .header("X-WAB-Timestamp", &ts)
+                .header("X-WAB-Signature-V2", format!("sha256={signature_v2}"))
+                .body(body.clone())
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => {
+                    last_error = None;
+                    break;
+                }
+                Ok(resp) => {
+                    last_error = Some(format!("HTTP {}", resp.status()));
+                    log::warn!("webhook delivery got HTTP {} (attempt {attempt})", resp.status());
+                }
+                Err(e) => {
+                    last_error = Some(e.to_string());
+                    log::warn!("webhook delivery failed (attempt {attempt}): {e}");
+                }
+            }
         }
+        state.set_webhook_error(last_error);
     });
 }
 

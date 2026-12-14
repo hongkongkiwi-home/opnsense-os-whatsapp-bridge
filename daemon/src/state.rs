@@ -62,6 +62,34 @@ struct Inner {
     read_chats: HashSet<String>,
     restarts: u64,
     next_msg_id: u64,
+    /// Server-side temporary ban, surfaced via status/webhook (see BanInfo).
+    ban: Option<BanInfo>,
+    /// Server-pushed retirement deadline for this build (unix seconds).
+    client_expires_at: Option<i64>,
+    /// Server reported this library build as outdated at connect.
+    client_outdated: bool,
+    /// Description of the last failed webhook delivery; cleared on success.
+    webhook_last_error: Option<String>,
+    /// Raw serialized wa::Message per WhatsApp message id, session-bound and
+    /// bounded, so forwards can reconstruct the original payload. Never
+    /// persisted to disk or serialized into webhooks/API output.
+    raw_messages: std::collections::HashMap<String, Vec<u8>>,
+    raw_order: VecDeque<String>,
+}
+
+/// Bounded number of raw messages kept for forwarding.
+const RAW_MESSAGE_MAX: usize = 500;
+
+/// Server-side temporary ban state, reported by `/api/v1/status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BanInfo {
+    pub code: String,
+    pub expire_secs: u64,
+    pub expires_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 pub struct AppState {
@@ -368,6 +396,82 @@ impl AppState {
     pub fn note_restart(&self) {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).restarts += 1;
     }
+    /// Records a server-side temporary ban; `/api/v1/status` reports it until
+    /// the deadline passes.
+    pub fn set_ban(&self, code: String, expire_secs: u64, message: Option<String>, url: Option<String>) {
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() + expire_secs)
+            .unwrap_or(0);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.ban = Some(BanInfo { code, expire_secs, expires_at, message, url });
+    }
+    /// Records the server-pushed retirement deadline for this build.
+    pub fn set_client_expiration(&self, expires_at: Option<i64>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).client_expires_at = expires_at;
+    }
+    pub fn set_client_outdated(&self, outdated: bool) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).client_outdated = outdated;
+    }
+    /// Records the last webhook delivery failure (cleared by a success).
+    pub fn set_webhook_error(&self, error: Option<String>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).webhook_last_error = error;
+    }
+    /// Keeps the raw serialized message for session-bound forwarding. Bounded;
+    /// the oldest entry is evicted first. Never persisted to disk.
+    pub fn store_raw_message(&self, msg_id: &str, bytes: Vec<u8>) {
+        if msg_id.is_empty() || bytes.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.raw_messages.contains_key(msg_id) {
+            return;
+        }
+        inner.raw_messages.insert(msg_id.to_string(), bytes);
+        inner.raw_order.push_back(msg_id.to_string());
+        while inner.raw_order.len() > RAW_MESSAGE_MAX {
+            let dropped = inner.raw_order.pop_front();
+            if let Some(id) = dropped {
+                inner.raw_messages.remove(&id);
+            }
+        }
+    }
+    /// The raw serialized message bytes for a WhatsApp message id, when that
+    /// message was received during the current daemon run.
+    pub fn raw_message(&self, msg_id: &str) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .raw_messages
+            .get(msg_id)
+            .cloned()
+    }
+    /// Looks up a stored message by chat + WhatsApp message id (newest match).
+    pub fn stored_message(&self, chat: &str, msg_id: &str) -> Option<StoredMessage> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.chat == chat && m.msg_id == msg_id)
+            .cloned()
+    }
+    /// Applies a read receipt: flips `read` on matching stored messages.
+    /// Returns how many messages were updated.
+    pub fn mark_receipts_read(&self, chat: &str, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut n = 0;
+        for m in inner.messages.iter_mut() {
+            if m.chat == chat && ids.iter().any(|id| id == &m.msg_id) && !m.read {
+                m.read = true;
+                n += 1;
+            }
+        }
+        n
+    }
 
     /// The running bot's client, if a session is active.
     pub async fn client(&self) -> Option<std::sync::Arc<whatsapp_rust::Client>> {
@@ -421,9 +525,26 @@ impl AppState {
         let stored_messages;
         let restarts;
         let connected;
+        let last_message_ts;
+        let ban;
+        let client_expires_at;
+        let client_outdated;
+        let webhook_last_error;
         {
             let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             connected = inner.connected;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            // Bans expire silently: only surface a deadline still in the future.
+            ban = inner
+                .ban
+                .clone()
+                .filter(|b| b.expires_at > now_secs);
+            client_expires_at = inner.client_expires_at;
+            client_outdated = inner.client_outdated;
+            webhook_last_error = inner.webhook_last_error.clone();
             qr_expires_secs = inner
                 .pairing
                 .qr_expires
@@ -444,6 +565,9 @@ impl AppState {
                 .unwrap_or_default();
             stored_messages = inner.messages.len();
             restarts = inner.restarts;
+            // Timestamp of the newest stored message: an activity signal for
+            // dashboards without exposing any message content.
+            last_message_ts = inner.messages.back().map(|m| m.ts);
         }
         serde_json::json!({
             "ok": true,
@@ -456,6 +580,11 @@ impl AppState {
             "webhook_enabled": self.cfg.webhook_url.is_some(),
             "history_sync": !self.cfg.skip_history_sync,
             "stored_messages": stored_messages,
+            "last_message_ts": last_message_ts,
+            "ban": ban,
+            "client_expires_at": client_expires_at,
+            "client_outdated": client_outdated,
+            "webhook_last_error": webhook_last_error,
             "listen": self.cfg.listen.to_string(),
             "pairing": {
                 "qr_active": qr_expires_secs > 0,

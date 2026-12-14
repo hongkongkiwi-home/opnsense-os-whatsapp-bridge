@@ -16,7 +16,7 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 - **Security** — API token (auto-generated, stored 0600 in the data dir), optional CIDR allow-list, configurable message retention
 - **Self-healing** — auto-reconnect with backoff, QR auto-regeneration while unpaired, automatic wipe + re-pair after server-side logouts (device removed / session replaced), received messages persisted to `messages.jsonl`
 - **Message actions** — reactions, read receipts (chat-wide app-state sync), typing indicators, revoke-for-everyone, and downloads of received media via `/api/v1/media?id=…`
-- **UI** — status/pairing/test-send/token pages, Settings form, log viewer, dashboard widget
+- **UI** — status/pairing/test-send/token pages, Settings form, log viewer, dashboard widget (setup/status only — no message content on the dashboard)
 
 ## Install
 
@@ -73,9 +73,24 @@ Base URL: `http://<router-ip>:9510` — all `/api/v1/*` endpoints need `Authoriz
 | POST | `/api/v1/pair/restart` | Fresh pairing session (new QR) |
 | POST | `/api/v1/logout` | Unlink the device and wipe the local session |
 | POST | `/api/v1/send/text` | `{"to": "+64…", "text": "hi"}` |
-| POST | `/api/v1/send/media` | `{"to": "…", "type": "image\|video\|audio\|document\|sticker", "url": "https://…", "b64": "…", "caption": "…", "filename": "…", "mime": "…"}` (URL or base64, max 64 MiB) |
+| POST | `/api/v1/send/media` | `{"to": "…", "type": "image\|video\|audio\|voice\|document\|sticker", "url": "https://…", "b64": "…", "caption": "…", "filename": "…", "mime": "…", "duration": 30}` (`voice` = push-to-talk audio note; URL or base64, max 64 MiB) |
+| POST | `/api/v1/send/reaction` | `{"to": "…", "msg_id": "…", "emoji": "👍", "sender": "…", "from_me": false}` (empty emoji removes) |
+| POST | `/api/v1/message/revoke` | Delete-for-everyone a previously sent message (`{"to", "msg_id", "sender", "from_me"}`) |
+| POST | `/api/v1/message/edit` | Edit the text of a message this device sent (`{"chat", "msg_id", "text"}`) |
+| POST | `/api/v1/message/forward` | Forward a session message (`{"to", "chat", "msg_id"}`; session-bound) |
+| POST | `/api/v1/chat/read` | Mark a chat read (`{"chat": "<jid>"}`) |
+| POST | `/api/v1/chat/typing` | `{"to": "…", "typing": true}` |
+| GET | `/api/v1/groups` | Groups this device participates in |
+| POST | `/api/v1/groups/create` | `{"subject": "…", "members": ["+64…"]}` |
+| POST | `/api/v1/groups/info` | Full metadata for `{"jid"}` (subject, description, settings, participants) |
+| POST | `/api/v1/groups/update` | `{"jid", "subject"?, "description"? (string or null), "announce"?, "locked"?, "ephemeral_secs"?}` |
+| POST | `/api/v1/groups/participants` | `{"jid", "action": "add\|remove\|promote\|demote", "members": [...]}` |
+| POST | `/api/v1/groups/invite` | `{"jid", "reset": false}` → invite link |
+| POST | `/api/v1/contacts/check` | `{"users": ["+64…"]}` → registered on WhatsApp / business name |
+| POST | `/api/v1/contacts/info` | `{"users": ["+64…"]}` → about/status, picture id, business name |
+| GET | `/api/v1/media?id=…` | Download media of a stored message (decrypted; max 64 MiB, session-bound) |
 | GET | `/api/v1/messages?chat=<jid>&limit=50` | Recent received messages (ring buffer, capped by retention) |
-| GET | `/api/v1/events` | Server-sent events: `message`, `connected`, `disconnected`, `pairing_qr`, `pairing_code`, `pair_success`, `logged_out`, … |
+| GET | `/api/v1/events` | Server-sent events: `message`, `receipt`, `undecryptable`, `temporary_ban`, `connected`, `disconnected`, `pairing_qr`, `pairing_code`, `pair_success`, `logged_out`, … |
 | POST | `/api/v1/webhook/test` | Dispatch a test event to the configured webhook |
 
 `to` accepts a bare international number (`+64211234567` → `…@s.whatsapp.net`) or a full JID (`123456789@g.us` for groups).
@@ -119,6 +134,8 @@ Signature headers: `X-WAB-Signature: sha256=<hex hmac-sha256(secret, body)>` (v1
 
 `POST /api/v1/send/media` and the MCP media tool fetch URLs with SSRF protection: http(s) only, and targets resolving to loopback, link-local or unspecified addresses (the firewall's own services) are rejected at every redirect hop (up to 3).
 
+Webhook deliveries are retried up to 3 times with exponential backoff; the last failure is reported as `webhook_last_error` in `/api/v1/status`. Webhooks are best-effort at-least-once per delivery — receivers should tolerate repeats and gaps (there is no durable replay queue).
+
 ## MCP endpoint (AI agents)
 
 The daemon embeds an [MCP](https://modelcontextprotocol.io) server so downstream AI agents (Claude Code, Cursor, …) can control WhatsApp. It is **off by default** and uses credentials that are fully separate from the API token above.
@@ -146,9 +163,9 @@ Every credential carries a scope set that gates the visible tools. `admin` is ne
 
 | Scope | Tools |
 | --- | --- |
-| `read` | `whatsapp_status`, `whatsapp_list_groups`, `whatsapp_get_messages` |
-| `send` | `whatsapp_send_text`, `whatsapp_send_media`, `whatsapp_send_reaction`, `whatsapp_mark_chat_read`, `whatsapp_set_typing` |
-| `admin` | `whatsapp_pair_start`, `whatsapp_pair_cancel`, `whatsapp_pair_restart`, `whatsapp_logout`, `whatsapp_revoke_message` |
+| `read` | `whatsapp_status`, `whatsapp_list_groups`, `whatsapp_get_messages`, `whatsapp_check_contact` |
+| `send` | `whatsapp_send_text`, `whatsapp_send_media`, `whatsapp_send_reaction`, `whatsapp_edit_message`, `whatsapp_mark_chat_read`, `whatsapp_set_typing` |
+| `admin` | `whatsapp_pair_start`, `whatsapp_pair_cancel`, `whatsapp_pair_restart`, `whatsapp_logout`, `whatsapp_revoke_message`, `whatsapp_create_group`, `whatsapp_group_participants` |
 
 MCP admin endpoints (master API token): `GET/POST /api/v1/mcp/agents`, `POST /api/v1/mcp/agents/revoke`, `GET /api/v1/mcp/clients`, `POST /api/v1/mcp/clients/revoke`, `GET /api/v1/mcp/pending`, `POST /api/v1/mcp/approve` (`{"request_id": "…", "decision": "approve"\|"deny", "scopes": […]?}`).
 

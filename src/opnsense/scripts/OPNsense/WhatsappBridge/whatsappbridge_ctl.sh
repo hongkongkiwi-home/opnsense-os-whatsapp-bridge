@@ -126,11 +126,15 @@ out = {
     "listen_port": os.environ.get("PORT", "9510"),
 }
 for key in ("connected", "logged_in", "session", "device_name", "uptime_secs", "restarts",
-            "webhook_enabled", "history_sync", "stored_messages", "version", "pairing", "phone"):
+            "webhook_enabled", "history_sync", "stored_messages", "last_message_ts",
+            "ban", "client_expires_at", "client_outdated", "webhook_last_error",
+            "version", "pairing", "phone"):
     if key in daemon:
         out[key] = daemon[key]
 sess = daemon.get("session", {})
-if sess.get("logged_in"):
+if daemon.get("ban"):
+    out["status"] = "banned"
+elif sess.get("logged_in"):
     out["status"] = "running"
 elif daemon.get("pairing", {}).get("qr_active") or daemon.get("pairing", {}).get("code_active"):
     out["status"] = "pairing"
