@@ -6,6 +6,8 @@ mod events;
 mod httpclient;
 mod mcp;
 mod mcp_auth;
+#[cfg(test)]
+mod router_tests;
 mod state;
 mod webhook;
 mod webui;
