@@ -68,7 +68,10 @@ whatsappbridge_start()
     fi
     # session store / message log / token files get no world bits
     umask 077
-    /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
+    # Explicit fd redirection: daemon(8) keeps inherited stdout/stderr open,
+    # which would hold interactive ssh sessions (rc.d restart over ssh) open
+    # after the command returns. Logging goes to syslog via -S either way.
+    /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname} </dev/null >/dev/null 2>&1
 }
 
 # daemon(8) -r respawns the child whenever it exits, so the supervisor must be
