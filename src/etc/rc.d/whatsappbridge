@@ -71,29 +71,35 @@ whatsappbridge_start()
     /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
 }
 
-# daemon(8) -r respawns the child whenever it exits, so `kill $(cat pidfile)`
-# alone never stops the service (the supervisor just starts a new child).
-# Signal the supervisor first — it stops respawning — then the child.
+# daemon(8) -r respawns the child whenever it exits, so the supervisor must be
+# signalled for a real stop. Sweep every supervisor and child matching this
+# service: stale pairs left behind by failed stops would otherwise keep
+# respawning children that race each other for the listen port.
 whatsappbridge_stop()
 {
-    child=""
+    local pid cmd victims=""
+    for pid in $(pgrep -f whatsappbridge-daemon 2>/dev/null || true); do
+        cmd=$(ps -o command= -p "$pid" 2>/dev/null || true)
+        case "$cmd" in
+            *whatsappbridge-daemon*)
+                kill "$pid" 2>/dev/null || true
+                victims="$victims $pid" ;;
+        esac
+    done
     if [ -f "${pidfile}" ]; then
-        child=$(cat "${pidfile}" 2>/dev/null || true)
+        pid=$(cat "${pidfile}" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            victims="$victims $pid"
+        fi
     fi
-    if [ -z "${child}" ] || ! kill -0 "${child}" 2>/dev/null; then
-        # pidfile stale/absent: fall back to locating the daemon pair.
-        child=$(pgrep -f "${procname}" 2>/dev/null | head -n 1 || true)
-    fi
-    if [ -z "${child}" ]; then
-        echo "whatsappbridge not running?"
-        return 0
-    fi
-    sup=$(ps -o ppid= -p "${child}" 2>/dev/null | tr -d ' \t')
-    case "$(ps -o command= -p "${sup}" 2>/dev/null)" in
-        */daemon*whatsappbridge*) kill "${sup}" 2>/dev/null || true ;;
-    esac
-    kill "${child}" 2>/dev/null || true
-    wait_for_pids "${child}"
+    wait_for_pids $victims
+    # Escalate so a wedged process can never make start race the listen port.
+    for pid in $victims; do
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
 }
 
 whatsappbridge_stop_postcmd()
