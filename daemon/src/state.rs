@@ -8,8 +8,9 @@ use whatsapp_rust::bot::BotHandle;
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct StoredMessage {
+    pub id: u64,
     pub ts: u64,
     pub chat: String,
     pub sender: String,
@@ -20,6 +21,24 @@ pub struct StoredMessage {
     pub kind: String,
     pub text: String,
     pub mime: Option<String>,
+    pub read: bool,
+    /// True when the original message carried downloadable media that this
+    /// daemon can fetch via GET /api/v1/media?id=… (session-bound; media
+    /// keys are never serialized out).
+    pub has_media: bool,
+}
+
+/// Private per-message metadata for downloading received media. Never
+/// serialized to API/webhook output.
+#[derive(Debug, Clone)]
+pub struct MediaMeta {
+    pub direct_path: String,
+    pub media_key: Vec<u8>,
+    pub file_sha256: Vec<u8>,
+    pub file_enc_sha256: Vec<u8>,
+    pub file_length: u64,
+    /// daemon media-kind string: image|video|audio|document|sticker|voice
+    pub kind: String,
 }
 
 #[derive(Default)]
@@ -37,7 +56,9 @@ struct Inner {
     phone: Option<String>,
     pairing: Pairing,
     messages: VecDeque<StoredMessage>,
+    media: std::collections::HashMap<u64, MediaMeta>,
     restarts: u64,
+    next_msg_id: u64,
 }
 
 pub struct AppState {
@@ -48,6 +69,9 @@ pub struct AppState {
     pub bot_handle: tokio::sync::Mutex<Option<BotHandle>>,
     /// Serializes session rebuilds.
     pub restart_lock: tokio::sync::Mutex<()>,
+    /// Set right before a user-initiated logout so server-side LoggedOut
+    /// events during that flow do not trigger auto-recovery.
+    pub manual_logout_until: std::sync::atomic::AtomicU64,
     started: Instant,
     inner: Mutex<Inner>,
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
@@ -60,16 +84,19 @@ impl AppState {
             .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        let state = Self {
             cfg,
             token,
             http,
             bot_handle: tokio::sync::Mutex::new(None),
             restart_lock: tokio::sync::Mutex::new(()),
+            manual_logout_until: std::sync::atomic::AtomicU64::new(0),
             started: Instant::now(),
             inner: Mutex::new(Inner::default()),
             events,
-        }
+        };
+        state.load_persisted_messages();
+        state
     }
 
     pub fn broadcast(&self, value: serde_json::Value) {
@@ -80,12 +107,53 @@ impl AppState {
         self.events.subscribe()
     }
 
-    pub fn store_message(&self, msg: StoredMessage) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.messages.push_back(msg);
-        while inner.messages.len() > self.cfg.message_retention {
-            inner.messages.pop_front();
+    pub fn store_message(&self, mut msg: StoredMessage, media: Option<MediaMeta>) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.next_msg_id += 1;
+            msg.id = inner.next_msg_id;
+            if let Some(meta) = &media {
+                inner.media.insert(msg.id, meta.clone());
+                msg.has_media = true;
+            }
+            inner.messages.push_back(msg.clone());
+            while inner.messages.len() > self.cfg.message_retention {
+                let dropped = inner.messages.pop_front();
+                if let Some(d) = dropped {
+                    inner.media.remove(&d.id);
+                }
+            }
         }
+        self.persist_message(&msg);
+    }
+
+    /// Appends the message to <data_dir>/messages.jsonl so received history
+    /// survives daemon restarts (session-internal media keys are never
+    /// persisted — media download therefore only covers the current run).
+    fn persist_message(&self, msg: &StoredMessage) {
+        use std::io::Write;
+        let path = self.cfg.data_dir.join("messages.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(line) = serde_json::to_string(msg) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    /// Loads previously received messages back into the ring buffer.
+    pub fn load_persisted_messages(&self) {
+        let path = self.cfg.data_dir.join("messages.jsonl");
+        let Ok(content) = std::fs::read_to_string(path) else { return };
+        let mut inner = self.inner.lock().unwrap();
+        let mut loaded: VecDeque<StoredMessage> = content
+            .lines()
+            .filter_map(|l| serde_json::from_str::<StoredMessage>(l).ok())
+            .collect();
+        for m in &loaded {
+            inner.next_msg_id = inner.next_msg_id.max(m.id);
+        }
+        loaded.truncate(self.cfg.message_retention);
+        inner.messages = loaded;
     }
 
     pub fn recent_messages(&self, chat: Option<&str>, limit: usize) -> Vec<StoredMessage> {
@@ -102,6 +170,48 @@ impl AppState {
 
     pub fn set_connected(&self, connected: bool) {
         self.inner.lock().unwrap().connected = connected;
+    }
+
+    /// Marks every stored incoming message of `chat` as read. Returns the
+    /// number of messages flipped.
+    pub fn mark_chat_read(&self, chat: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let mut n = 0;
+        for m in inner.messages.iter_mut() {
+            if m.chat == chat && !m.from_me && !m.read {
+                m.read = true;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Stored message + its (private) media metadata, by id.
+    pub fn message_with_media(&self, id: u64) -> Option<(StoredMessage, MediaMeta)> {
+        let inner = self.inner.lock().unwrap();
+        let meta = inner.media.get(&id)?.clone();
+        let msg = inner.messages.iter().find(|m| m.id == id)?.clone();
+        Some((msg, meta))
+    }
+
+    pub fn note_manual_logout(&self) {
+        self.manual_logout_until.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64 + 30_000)
+                .unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn manual_logout_recent(&self) -> bool {
+        let until = self
+            .manual_logout_until
+            .load(std::sync::atomic::Ordering::Relaxed);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_millis() as u64) < until)
+            .unwrap_or(false)
     }
 
     pub fn set_logged_in(&self, _logged_in: bool) {

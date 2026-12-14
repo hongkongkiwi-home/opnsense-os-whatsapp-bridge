@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.0] - 2026-12-14
+
+### Added
+- Received media download: `GET /api/v1/media?id=…` decrypts media of stored messages (session-bound).
+- Message actions: reactions (`send/reaction`), revoke-for-everyone (`message/revoke`), chat mark-read (`chat/read`), typing indicators (`chat/typing`), joined groups list (`groups`).
+- Received messages persisted to `messages.jsonl` and reloaded on restart.
+- Automatic re-pairing: QR sessions regenerate while unpaired; server-side logouts (device removed / session replaced) wipe the store and restart pairing automatically.
+- Presence: device marks itself available on connect.
+- Web UI: per-message actions (reactions / mark read / media download), media sender (type + URL + caption), API-exposure indicator, copy-curl examples.
+
+### Fixed
+- Status API exposes pairing countdown fields (UI countdowns were dead).
+- rc.d: values containing spaces (default device name) corrupted the daemon command line.
+- Daemon shutdown could hang on open SSE connections.
+- deploy: stop the service before replacing the binary ("Text file busy"); remote stop via POSIX sh (csh incompatibility).
+- CI: FreeBSD VM build OOM (LTO/job caps, target-dir sync removal).
+
+### Changed
+- Version 1.1.0 across Makefile / Cargo.toml / plugin version metadata.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

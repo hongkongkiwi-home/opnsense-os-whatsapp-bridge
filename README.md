@@ -13,7 +13,9 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 - **REST API** — send text and media (image / video / audio / document / sticker by URL or base64), read status, list recent messages
 - **SSE event stream** — live `message`, `connected`, `disconnected`, `pairing` events
 - **Webhooks** — every event POSTed as JSON to your URL, HMAC-SHA256 signed (`X-WAB-Signature: sha256=…`)
-- **Security** — API token (auto-generated, stored 0600 in the data dir), optional CIDR allow-list, in-memory message retention cap
+- **Security** — API token (auto-generated, stored 0600 in the data dir), optional CIDR allow-list, configurable message retention
+- **Self-healing** — auto-reconnect with backoff, QR auto-regeneration while unpaired, automatic wipe + re-pair after server-side logouts (device removed / session replaced), received messages persisted to `messages.jsonl`
+- **Message actions** — reactions, read receipts (chat-wide app-state sync), typing indicators, revoke-for-everyone, and downloads of received media via `/api/v1/media?id=…`
 - **UI** — status/pairing/test-send/token pages, Settings form, log viewer, dashboard widget
 
 ## Install

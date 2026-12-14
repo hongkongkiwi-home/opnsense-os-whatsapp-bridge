@@ -5,6 +5,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, Sse};
+use axum::body::Body;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -14,6 +15,246 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use whatsapp_rust::waproto::whatsapp as wa;
+
+/// GET /api/v1/media?id=<stored message id> — downloads and decrypts the
+/// media attached to a received message. Requires an active session.
+async fn media_download(
+    State(state): State<SharedState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let id: u64 = match params.get("id").and_then(|v| v.parse().ok()) {
+        Some(id) => id,
+        None => return bad_request("missing 'id' query parameter".into()),
+    };
+    let (msg, media) = match state.message_with_media(id) {
+        Some(v) => v,
+        None => return bad_request(format!("no stored media for id {id}")),
+    };
+    let client = match state.client().await {
+        Some(c) => c,
+        None => return unavailable("bot is not running".into()),
+    };
+    let media_type = match media.kind.as_str() {
+        "image" => whatsapp_rust::wacore::download::MediaType::Image,
+        "video" => whatsapp_rust::wacore::download::MediaType::Video,
+        "audio" | "voice" => whatsapp_rust::wacore::download::MediaType::Audio,
+        "document" => whatsapp_rust::wacore::download::MediaType::Document,
+        "sticker" => whatsapp_rust::wacore::download::MediaType::Sticker,
+        other => return bad_request(format!("message kind '{other}' is not downloadable")),
+    };
+    let params = match whatsapp_rust::download::DownloadParams::encrypted(
+        &media.direct_path,
+        &media.media_key,
+        &media.file_sha256,
+        &media.file_enc_sha256,
+        media.file_length,
+        media_type,
+    ) {
+        Ok(p) => p,
+        Err(e) => return bad_request(format!("invalid media parameters: {e}")),
+    };
+    match client
+        .download(&params, whatsapp_rust::download::DownloadLimits::default())
+        .await
+    {
+        Ok(bytes) => {
+            let mime = msg.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
+            (
+                StatusCode::OK,
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"media-{id}\""),
+                    ),
+                ],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("media download failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Parses `to`/`chat`/`sender` style strings into JIDs.
+fn parse_jid_param(raw: &str) -> Result<whatsapp_rust::Jid, String> {
+    parse_target(raw)
+}
+
+async fn send_reaction(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(to) = body.get("to").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'to' field".into());
+    };
+    let Some(msg_id) = body.get("msg_id").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'msg_id' field".into());
+    };
+    let emoji = body
+        .get("emoji")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let from_me = body.get("from_me").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sender_raw = body.get("sender").and_then(|v| v.as_str()).unwrap_or("");
+    let to_jid = match parse_target(to) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    let sender = if sender_raw.is_empty() {
+        None
+    } else {
+        match parse_target(sender_raw) {
+            Ok(j) => Some(j),
+            Err(e) => return bad_request(e),
+        }
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let id = match whatsapp_rust::MessageId::new(msg_id) {
+        Ok(id) => id,
+        Err(e) => return bad_request(format!("invalid msg_id: {e}")),
+    };
+    let target = match whatsapp_rust::MessageRef::new(&to_jid, id, sender.as_ref(), from_me) {
+        Ok(t) => t,
+        Err(e) => return bad_request(format!("invalid message reference: {e}")),
+    };
+    match client.send_reaction(&target, &emoji).await {
+        Ok(result) => Json(json!({"ok": true, "message_id": result.message_id.to_string()})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("reaction failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn revoke_message(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let (Some(to), Some(msg_id)) = (
+        body.get("to").and_then(|v| v.as_str()),
+        body.get("msg_id").and_then(|v| v.as_str()),
+    ) else {
+        return bad_request("missing 'to' / 'msg_id' fields".into());
+    };
+    let from_me = body.get("from_me").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sender_raw = body.get("sender").and_then(|v| v.as_str()).unwrap_or("");
+    let to_jid = match parse_target(to) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    let sender = if sender_raw.is_empty() {
+        None
+    } else {
+        match parse_target(sender_raw) {
+            Ok(j) => Some(j),
+            Err(e) => return bad_request(e),
+        }
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let id = match whatsapp_rust::MessageId::new(msg_id) {
+        Ok(id) => id,
+        Err(e) => return bad_request(format!("invalid msg_id: {e}")),
+    };
+    let target = match whatsapp_rust::MessageRef::new(&to_jid, id, sender.as_ref(), from_me) {
+        Ok(t) => t,
+        Err(e) => return bad_request(format!("invalid message reference: {e}")),
+    };
+    match client.revoke_message(&target).await {
+        Ok(result) => Json(json!({"ok": true, "message_id": result.message_id.to_string()})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("revoke failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn chat_read(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(chat) = body.get("chat").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'chat' field (chat jid)".into());
+    };
+    let chat_jid = match parse_target(chat) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let flipped = state.mark_chat_read(&chat_jid.to_string());
+    match client.chat_actions().mark_chat_as_read(&chat_jid, true, None).await {
+        Ok(()) => Json(json!({"ok": true, "chat": chat_jid.to_string(), "messages_marked": flipped})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("mark read failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn chat_typing(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+    let Some(to) = body.get("to").and_then(|v| v.as_str()) else {
+        return bad_request("missing 'to' field".into());
+    };
+    let typing = body.get("typing").and_then(|v| v.as_bool()).unwrap_or(true);
+    let to_jid = match parse_target(to) {
+        Ok(j) => j,
+        Err(e) => return bad_request(e),
+    };
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let res = if typing {
+        client.chatstate().send_composing(&to_jid).await
+    } else {
+        client.chatstate().send_paused(&to_jid).await
+    };
+    match res {
+        Ok(()) => Json(json!({"ok": true, "typing": typing})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("typing indicator failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn groups(State(state): State<SharedState>) -> Response {
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.groups().list_participating().await {
+        Ok(list) => {
+            let items: Vec<Value> = list
+                .iter()
+                .map(|g| {
+                    json!({
+                        "jid": g.id.to_string(),
+                        "subject": g.subject,
+                        "participants": g.participant_count,
+                    })
+                })
+                .collect();
+            Json(json!({"ok": true, "groups": items})).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("groups query failed: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+
 
 type SharedState = Arc<AppState>;
 
@@ -28,6 +269,12 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/send/text", post(send_text))
         .route("/api/v1/send/media", post(send_media))
+        .route("/api/v1/send/reaction", post(send_reaction))
+        .route("/api/v1/message/revoke", post(revoke_message))
+        .route("/api/v1/chat/read", post(chat_read))
+        .route("/api/v1/chat/typing", post(chat_typing))
+        .route("/api/v1/groups", get(groups))
+        .route("/api/v1/media", get(media_download))
         .route("/api/v1/messages", get(messages))
         .route("/api/v1/events", get(events))
         .route("/api/v1/webhook/test", post(webhook_test))
@@ -221,6 +468,7 @@ async fn pair_restart(State(state): State<SharedState>) -> Response {
 }
 
 async fn logout(State(state): State<SharedState>) -> Response {
+    state.note_manual_logout();
     if let Some(client) = state.client().await {
         if !client.is_logged_in() {
             return conflict("not paired".into());

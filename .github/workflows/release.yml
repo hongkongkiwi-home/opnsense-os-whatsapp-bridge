@@ -77,6 +77,8 @@ jobs:
             sh ./scripts/build-freebsd.sh
             sh ./scripts/build-pkg.sh
             ls -lh dist/
+            # keep the post-run repo sync small (target/ is multi-GB)
+            rm -rf daemon/target
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:

@@ -102,9 +102,9 @@ async fn start_bot(state: Arc<AppState>, wipe_session: bool) -> Result<(), Strin
         .with_http_client(httpclient::ReqwestHttpClient::new().map_err(|e| format!("http client: {e}"))?)
         .with_runtime(whatsapp_rust::TokioRuntime)
         .with_push_name(state.cfg.device_name.clone())
-        .on_event(move |event, _client| {
+        .on_event(move |event, client| {
             let st = handler_state.clone();
-            async move { events::handle_event(&st, &event).await }
+            async move { events::handle_event(&st, &client, &event).await }
         });
     if state.cfg.skip_history_sync {
         builder = builder.skip_history_sync();

@@ -101,6 +101,11 @@ button.big{padding:13px 26px;font-size:15px;border-radius:12px}
 .log .ln{display:flex;gap:8px}
 .log .t{color:var(--dim);flex-shrink:0}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.mini{background:var(--card);border:1px solid var(--line);color:var(--muted);border-radius:6px;padding:1px 6px;font-size:11px;cursor:pointer;box-shadow:none}
+.mini:hover{color:var(--fg);border-color:var(--accent)}
+.minibar{display:inline-flex;gap:3px;margin-left:8px;opacity:.55}
+.msgrow:hover .minibar{opacity:1}
+.dlink{color:var(--accent);font-size:12px;text-decoration:none}
 .toasts{position:fixed;right:18px;bottom:18px;display:grid;gap:8px;z-index:50}
 .toast{background:var(--card2);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:10px 14px;font-size:13px;box-shadow:0 10px 30px rgba(2,6,17,.5);animation:slidein .2s ease-out;max-width:340px}
 .toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--err)} .toast.warn{border-left-color:var(--warn)}
@@ -159,6 +164,7 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
           <div class="stat"><div class="k">Uptime</div><div class="v" id="st-uptime">—</div></div>
           <div class="stat"><div class="k">Messages</div><div class="v" id="st-msgs">—</div></div>
           <div class="stat"><div class="k">Webhook</div><div class="v" id="st-webhook">—</div></div>
+          <div class="stat"><div class="k">API bind</div><div class="v" id="st-expose">—</div></div>
         </div>
       </div>
       <div id="pair-error" class="banner err"></div>
@@ -365,6 +371,9 @@ function renderStatus(s) {
   $('st-uptime').textContent = fmtUptime(s.uptime_secs || 0);
   $('st-msgs').textContent = s.stored_messages != null ? s.stored_messages : '—';
   $('st-webhook').textContent = s.webhook_enabled ? 'enabled' : 'disabled';
+  const exposed = s.listen.startsWith('0.0.0.0') || s.listen.startsWith('::');
+  $('st-expose').textContent = exposed ? 'all interfaces' : 'local only';
+  $('st-expose').style.color = exposed ? 'var(--warn)' : 'var(--ok)';
   $('msg-count').textContent = s.stored_messages || 0;
 
   const loggedIn = !!sess.logged_in, conn = !!sess.socket_connected;
