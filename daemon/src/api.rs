@@ -1,7 +1,7 @@
 //! HTTP API: token-authenticated REST + SSE endpoints plus the embedded web UI.
 
 use crate::state::AppState;
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, Sse};
@@ -58,7 +58,16 @@ async fn media_download(
         .await
     {
         Ok(bytes) => {
-            let mime = msg.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
+            // Header values must be visible-ASCII without control characters;
+            // mime comes from remote messages, so filter aggressively.
+            let mime: String = msg
+                .mime
+                .unwrap_or_else(|| "application/octet-stream".into())
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '/' | '.' | '-' | '+' | ';' | ' ' | '='))
+                .collect();
+            let mime = mime.trim().to_string();
+            let mime = if mime.is_empty() { "application/octet-stream".to_string() } else { mime };
             (
                 StatusCode::OK,
                 [
@@ -297,6 +306,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(webui))
         .merge(protected)
         .merge(mcp)
+        // axum defaults to a 2 MiB body limit, which breaks the documented
+        // base64 media path; 128 MiB covers a 64 MiB fetch + b64 overhead
+        // while still capping request sizes.
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
 

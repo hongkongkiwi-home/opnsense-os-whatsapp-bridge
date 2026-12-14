@@ -65,6 +65,8 @@ whatsappbridge_start()
     if [ -n "${whatsappbridge_mcp_base_url}" ]; then
         export WHATSAPP_MCP_BASE_URL="${whatsappbridge_mcp_base_url}"
     fi
+    # session store / message log / token files get no world bits
+    umask 077
     /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
 }
 

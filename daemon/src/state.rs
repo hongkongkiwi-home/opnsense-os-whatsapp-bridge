@@ -162,6 +162,20 @@ impl AppState {
     fn persist_message(&self, msg: &StoredMessage) {
         use std::io::Write;
         let path = self.cfg.data_dir.join("messages.jsonl");
+        #[cfg(unix)]
+        let result = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut f| {
+                    let line = serde_json::to_string(msg)?;
+                    writeln!(f, "{line}")
+                })
+        };
+        #[cfg(not(unix))]
         let result = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -195,6 +209,16 @@ impl AppState {
     /// the file cannot grow without bound.
     pub fn load_persisted_messages(&self) {
         let path = self.cfg.data_dir.join("messages.jsonl");
+        // Files created before the 0600 hardening keep their old mode; fix on boot.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(
+                self.read_chats_path(),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
         let Ok(content) = std::fs::read_to_string(&path) else { return };
         let mut loaded: VecDeque<StoredMessage> = content
             .lines()
@@ -267,6 +291,14 @@ impl AppState {
         if n > 0 || inner.read_chats.insert(chat.to_string()) {
             let raw = serde_json::to_string(&inner.read_chats).unwrap_or_else(|_| "[]".into());
             let _ = std::fs::write(self.read_chats_path(), raw);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    self.read_chats_path(),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
         }
         n
     }
