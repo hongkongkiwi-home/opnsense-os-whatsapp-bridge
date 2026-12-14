@@ -1,6 +1,10 @@
 # os-whatsapp-bridge
 
-Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API.
+[![CI](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/hongkongkiwi-home/opnsense-os-whatsapp-bridge)](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest)
+[![License: BSD-2-Clause](https://img.shields.io/badge/License-BSD--2--Clause-blue.svg)](LICENSE)
+
+Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents). Part of the [hongkongkiwi-home](https://github.com/hongkongkiwi-home) OPNsense plugin collection ([opnsense-packages](https://github.com/hongkongkiwi-home/opnsense-packages)).
 
 The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (the actively maintained pure-Rust WhatsApp multi-device library, MIT), managed through the OPNsense UI with configd service controls, syslog integration and a dashboard widget.
 
@@ -10,28 +14,43 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 
 - **Always running** — rc.d service with `daemon(8)` supervision, autostart on boot, configd start/stop/restart
 - **Pairing from the UI** — scan a QR (rendered inline) or request an 8-character pairing code, then manage the linked account from Overview
-- **REST API** — send text and media (image / video / audio / document / sticker by URL or base64), read status, list recent messages
-- **SSE event stream** — live `message`, `connected`, `disconnected`, `pairing` events
-- **Webhooks** — every event POSTed as JSON to your URL, HMAC-SHA256 signed (`X-WAB-Signature: sha256=…`)
+- **REST API** — send text and media (image / video / audio / voice / document / sticker by URL or base64), read status, list recent messages
+- **SSE event stream** — live `message`, `receipt`, `connected`, `disconnected`, `pairing_qr`, `pairing_code`, `pair_success`, and health/ban events
+- **Webhooks** — every event POSTed as JSON to your URL, HMAC-SHA256 signed (`X-WAB-Signature-V2` + `X-WAB-Timestamp`, with legacy `X-WAB-Signature`)
+- **MCP server (opt-in)** — embedded [Model Context Protocol](https://modelcontextprotocol.io) endpoint (`POST /mcp`) with OAuth 2.1 + PKCE and scoped per-agent tokens (`read` / `send` / `admin`)
 - **Security** — API token (auto-generated, stored 0600 in the data dir), optional CIDR allow-list, configurable message retention
 - **Self-healing** — auto-reconnect with backoff, QR auto-regeneration while unpaired, automatic wipe + re-pair after server-side logouts (device removed / session replaced), received messages persisted to `messages.jsonl`
-- **Message actions** — reactions, read receipts (chat-wide app-state sync), typing indicators, revoke-for-everyone, and downloads of received media via `/api/v1/media?id=…`
+- **Message, group & contact actions** — reactions, read receipts (chat-wide app-state sync), typing indicators, edit, forward, revoke-for-everyone, group/contact queries & management, and downloads of received media via `/api/v1/media?id=…`
 - **UI** — Overview, Settings, API & webhooks, Logs, and a dashboard widget that shows status without message content
 
 ## Install
 
-### From a release package (recommended)
+### Via the `opnsense-packages` repository (recommended)
+
+`os-whatsapp-bridge` is published in the unified [hongkongkiwi-home/opnsense-packages](https://github.com/hongkongkiwi-home/opnsense-packages) package repository so installs and upgrades work directly through OPNsense's plugin manager (`pkg`).
+
+1. Register the package repository once on the OPNsense firewall (as `root`):
+
+   ```sh
+   fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-home/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+   ```
+
+2. Install the plugin from **System → Firmware → Plugins** in the OPNsense UI (search for `os-whatsapp-bridge`), or from the CLI:
+
+   ```sh
+   pkg install os-whatsapp-bridge
+   ```
+
+### 1-line installer (latest GitHub release)
+
+Downloads and installs the latest `.pkg` from [GitHub Releases](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest) (falling back to source + the prebuilt `amd64` daemon binary):
 
 ```sh
 # on the OPNsense firewall, as root
-fetch -o - https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest/download/os-whatsapp-bridge-1.0.0.pkg | pkg add -f -
-```
-
-Or the 1-line installer (source + prebuilt amd64 daemon):
-
-```sh
 fetch -o - https://raw.githubusercontent.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/main/scripts/install.sh | sh
 ```
+
+You can also download a specific `os-whatsapp-bridge-<version>.pkg` asset from [Releases](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest) and run `pkg add -f os-whatsapp-bridge-<version>.pkg`.
 
 ### From your dev machine
 
@@ -46,10 +65,15 @@ cd opnsense-os-whatsapp-bridge
 ```sh
 pkg install rust git
 git clone https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge
-cd opnsense-os-whatsapp-bridge/daemon && cargo build --release
-install -m 755 target/release/whatsappbridge-daemon /usr/local/bin/
-sh ../scripts/install.sh
+cd opnsense-os-whatsapp-bridge
+sh scripts/build-freebsd.sh
+sh scripts/build-pkg.sh
+pkg add -f dist/os-whatsapp-bridge-*.pkg
 ```
+
+### Uninstall
+
+Remove the package via **System → Firmware → Plugins** or `pkg remove os-whatsapp-bridge` (or `sh scripts/uninstall.sh` if installed outside `pkg`). Linked-device session data in `/var/db/whatsapp-bridge` is preserved until you remove it manually.
 
 ## Getting started
 
@@ -180,7 +204,6 @@ The client gets a `401` challenge, opens the OAuth flow, and the request appears
 
 > Note: the API is plain HTTP on your LAN. The MCP endpoint honors the same CIDR allow-list as the REST API (`Allowed CIDRs` setting); keep agent credentials inside trusted networks.
 
-
 ## Settings
 
 | Setting | Default | Notes |
@@ -191,9 +214,11 @@ The client gets a `401` challenge, opens the OAuth flow, and the request appears
 | Device name | `OPNsense Bridge` | Shown in WhatsApp → Linked devices |
 | Webhook URL / secret | empty | Signed event delivery |
 | Allowed CIDRs | empty | Comma-separated API allow-list (e.g. `192.168.1.0/24`) |
+| Enable MCP Endpoint | off | Expose `POST /mcp` + OAuth 2.1 for AI agents |
+| MCP Base URL | empty | External URL for OAuth discovery behind a proxy/hostname |
 | Skip history sync | on | Don't backfill chat history after pairing (lighter) |
-| Message retention | `500` | Received-message ring buffer size |
-| Log level | `info` | error / warn / info / debug |
+| Message retention | `500` | Received-message ring buffer size (`10`–`100000`) |
+| Log level | `info` | `error` / `warn` / `info` / `debug` |
 
 ## Development
 
@@ -215,12 +240,12 @@ sh scripts/build-freebsd.sh
 sh scripts/build-pkg.sh
 ```
 
-See [AGENTS.md](AGENTS.md) for the architecture map and repo invariants.
+See [AGENTS.md](AGENTS.md) for the architecture map and repo invariants, and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## Architecture
 
 ```
-daemon/           Rust daemon: whatsapp-rust session + axum REST/SSE API + webhooks + embedded UI
+daemon/           Rust daemon: whatsapp-rust session + axum REST/SSE API + MCP + webhooks + embedded UI
 src/etc/          rc.d service, plugins.inc.d registration, boot syshook
 src/opnsense/     MVC UI (models/controllers/views), configd actions, templates, widget, syslog config
 scripts/          build-freebsd.sh, build-pkg.sh, deploy.sh, install.sh, uninstall.sh
@@ -229,4 +254,4 @@ scripts/          build-freebsd.sh, build-pkg.sh, deploy.sh, install.sh, uninsta
 
 ## License
 
-BSD-2-Clause. WhatsApp and the whatsapp-rust library are unaffected third parties; this plugin is not affiliated with Meta.
+[BSD-2-Clause](LICENSE). Maintained by [hongkongkiwi-home](https://github.com/hongkongkiwi-home). WhatsApp and the `whatsapp-rust` library are unaffected third parties; this plugin is not affiliated with Meta.
