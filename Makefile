@@ -1,5 +1,5 @@
 PLUGIN_NAME=		whatsapp-bridge
-PLUGIN_VERSION=		1.2.0
+PLUGIN_VERSION=		1.2.1
 PLUGIN_COMMENT=		Always-on WhatsApp bridge with a REST and SSE API (whatsapp-rust)
 PLUGIN_MAINTAINER=	andy@starship.nexus
 PLUGIN_TIER=		3

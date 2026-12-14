@@ -1,6 +1,6 @@
 [package]
 name = "whatsappbridge-daemon"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Always-on WhatsApp bridge daemon (REST + SSE API) for the OPNsense os-whatsapp-bridge plugin"
