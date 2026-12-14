@@ -166,6 +166,61 @@ PY
     pairrestart) api POST /api/v1/pair/restart ;;
     qr)           api GET /api/v1/qr ;;
     logout)       api POST /api/v1/logout ;;
+    tools)
+        # Only fixed daemon routes are available to the OPNsense tools page.
+        # The JSON body arrives encoded so configd never expands user text.
+        if ! REQUEST="$(python3 - "${2:-}" "${3:-}" <<'PYCTL'
+import base64
+import json
+import sys
+from urllib.parse import urlencode
+
+operation, payload = sys.argv[1:]
+reads = {"groups": "/groups", "messages": "/messages", "agents": "/mcp/agents",
+         "clients": "/mcp/clients", "approvals": "/mcp/pending"}
+writes = {
+    "contact-check": "/contacts/check", "contact-info": "/contacts/info",
+    "group-info": "/groups/info", "group-create": "/groups/create",
+    "group-update": "/groups/update", "group-members": "/groups/participants",
+    "group-invite": "/groups/invite", "send-media": "/send/media",
+    "reaction": "/send/reaction", "edit": "/message/edit",
+    "forward": "/message/forward", "revoke": "/message/revoke",
+    "read": "/chat/read", "typing": "/chat/typing",
+    "agent-create": "/mcp/agents", "agent-revoke": "/mcp/agents/revoke",
+    "client-revoke": "/mcp/clients/revoke", "approval": "/mcp/approve",
+}
+try:
+    body = json.loads(base64.b64decode(payload, validate=True))
+    if not isinstance(body, dict):
+        sys.exit(1)
+    if operation in reads:
+        route = "/api/v1" + reads[operation]
+        if operation == "messages":
+            route += "?" + urlencode({"limit": 50, "chat": body["chat"]} if body.get("chat") else {"limit": 50})
+        print("GET", route)
+    elif operation in writes:
+        # Binary uploads use the daemon API. This path is for small JSON actions.
+        if operation == "send-media" and ("b64" in body or not body.get("url")):
+            sys.exit(1)
+        print("POST", "/api/v1" + writes[operation], json.dumps(body, separators=(",", ":")))
+    else:
+        sys.exit(1)
+except (ValueError, TypeError):
+    sys.exit(1)
+PYCTL
+        )"; then
+            echo '{"ok":false,"error":"Unsupported tool request"}'
+            exit 1
+        fi
+        METHOD="${REQUEST%% *}"
+        REQUEST="${REQUEST#* }"
+        ROUTE="${REQUEST%% *}"
+        if [ "$METHOD" = POST ]; then
+            API_BODY="${REQUEST#* }" api "$METHOD" "$ROUTE"
+        else
+            api "$METHOD" "$ROUTE"
+        fi
+        ;;
     sendmedia)
         TO="${2:-}" MTYPE="${3:-}" MURL="${4:-}" MCAP="${5:-}"
         API_BODY="$(TO="$TO" MTYPE="$MTYPE" MURL="$MURL" MCAP="$MCAP" python3 -c 'import json,os

@@ -15,6 +15,20 @@ class ServiceController extends ApiControllerBase
         return is_array($decoded) ? $decoded : ['ok' => false, 'raw' => $raw];
     }
 
+    public function toolsAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $operation = (string)$this->request->getPost('operation', 'string', '');
+        $payload = (string)$this->request->getPost('payload', null, '{}');
+        if (!preg_match('/^[a-z-]{1,32}$/D', $operation) || strlen($payload) > 16384 ||
+            !is_object(json_decode($payload))) {
+            return ['ok' => false, 'error' => 'Invalid tool request'];
+        }
+        return $this->runJsonAction('tools', [$operation, base64_encode($payload)]);
+    }
+
     public function reconfigureAction(): array
     {
         if (!$this->request->isPost()) {

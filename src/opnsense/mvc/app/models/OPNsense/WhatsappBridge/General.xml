@@ -72,8 +72,9 @@
                 <warn>warn</warn>
                 <info>info</info>
                 <debug>debug</debug>
+                <trace>trace</trace>
             </OptionValues>
-            <ValidationMessage>Log level must be one of error, warn, info or debug.</ValidationMessage>
+            <ValidationMessage>Log level must be one of error, warn, info, debug or trace.</ValidationMessage>
         </log_level>
     </items>
 </model>

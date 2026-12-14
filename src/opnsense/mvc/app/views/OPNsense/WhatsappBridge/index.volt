@@ -50,6 +50,13 @@
 #wab-bridge .bridge-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px 14px; }
 #wab-bridge .bridge-list dd { margin: 0; }
 #wab-bridge .bridge-rule { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px; }
+#wab-bridge .bridge-tool { border: 1px solid var(--line); border-radius: 5px; padding: 12px 16px; min-width: 0; }
+#wab-bridge .bridge-tool summary { cursor: pointer; font-weight: 600; }
+#wab-bridge .bridge-tool[open] > summary { margin-bottom: 12px; }
+#wab-bridge .bridge-results:not(:empty) { margin: 10px 0; }
+#wab-bridge .bridge-result { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#wab-bridge .bridge-result p { margin: 0; white-space: pre-wrap; }
+#wab-bridge .bridge-result .bridge-row { margin-top: 6px; }
 #wab-bridge .bridge-side .bridge-hint { margin-bottom: 12px; }
 #wab-bridge .bridge-log {
     margin: 14px 0 0; max-height: 55vh; overflow: auto; white-space: pre-wrap;
@@ -165,6 +172,7 @@ $(function () {
     $root.on('click', '[data-setting]', function () {
         showTab('settings', this.dataset.setting);
     });
+    $('#wab-open-tools').click(() => showTab('tools'));
     $('#btn-wab-view-logs').click(() => showTab('logs'));
 
     function loadStatus() {
@@ -473,7 +481,9 @@ $(function () {
         $('#btn-wab-send').text(media ? 'Send media' : 'Send message');
     });
     $('#wab-media-type').change(function () {
-        $('#wab-media-cap').parent().toggle(!['audio', 'sticker'].includes(this.value));
+        $('#wab-media-cap').parent().toggle(!['audio', 'voice', 'sticker'].includes(this.value));
+        $('#wab-media-filename').parent().toggle(this.value === 'document');
+        $('#wab-media-duration').parent().toggle(['video', 'audio', 'voice'].includes(this.value));
     });
     $('#wab-message-form').submit(function (e) {
         e.preventDefault();
@@ -487,11 +497,241 @@ $(function () {
         }
         const caption = $('#wab-media-cap').is(':visible') ? $('#wab-media-cap').val() : '';
         const payload = media ? {to, type: $('#wab-media-type').val(), url: value.trim(), caption} : {to, text: value};
-        post('#btn-wab-send', media ? 'sendMedia' : 'sendText', payload, function () {
+        function sent() {
             if ($body.val() === value) $body.val('');
             if (media && $('#wab-media-cap').val() === caption) $('#wab-media-cap').val('');
             feedback((media ? 'Media' : 'Message') + ' sent to ' + to + '.', 'success');
+        }
+        if (!media) return post('#btn-wab-send', 'sendText', payload, sent);
+        const filename = $('#wab-media-filename').val().trim();
+        const duration = $('#wab-media-duration').val();
+        const mime = $('#wab-media-mime').val().trim();
+        if (payload.type === 'document' && filename) payload.filename = filename;
+        if (['video', 'audio', 'voice'].includes(payload.type) && duration) payload.duration = Number(duration);
+        if (mime) payload.mime = mime;
+        if (payload.type === 'voice' || payload.filename || payload.duration || payload.mime) {
+            runTool('#btn-wab-send', 'send-media', payload, sent);
+        } else {
+            post('#btn-wab-send', 'sendMedia', payload, sent);
+        }
+    });
+
+    function runTool(button, operation, payload, done) {
+        post(button, 'tools', {operation, payload: JSON.stringify(payload)}, done);
+    }
+
+    function renderResults(id, items, render, emptyText) {
+        const $list = $(id).empty();
+        if (!items.length) $list.text(emptyText);
+        for (const item of items) render(item, $('<div class="bridge-result">').appendTo($list));
+    }
+
+    function resultButton($row, label, handler) {
+        $('<button type="button" class="btn btn-default btn-sm">').text(label).on('click', handler).appendTo($row);
+    }
+
+    function composeFor(recipient) {
+        $('#wab-send-to').val(recipient);
+        showTab('overview');
+        $('#wab-send-to').focus();
+    }
+
+    const membersFrom = value => value.split(/[\s,]+/).filter(Boolean);
+    $('#wab-contact-form').submit(function (event) {
+        event.preventDefault();
+        const user = $('#wab-contact').val().trim();
+        if (!user) return;
+        runTool('#wab-contact-submit', $('#wab-contact-operation').val(), {user}, data => {
+            renderResults('#wab-contact-result', data.users || [], (person, $row) => {
+                $('<strong>').text(decode(person.verified_name) || decode(person.jid)).appendTo($row);
+                const details = [person.jid, person.registered === false ? 'Not registered' : person.registered ? 'Registered' : '',
+                    person.business ? 'Business account' : '', person.status].filter(Boolean);
+                $('<p>').text(details.map(decode).join(' · ')).appendTo($row);
+                if (person.registered !== false) resultButton($row, 'Message', () => composeFor(decode(person.jid)));
+            }, 'No matching contact.');
         });
+    });
+
+    $('#wab-groups-load').click(function () {
+        runTool(this, 'groups', {}, data => renderResults('#wab-groups-list', data.groups || [], (group, $row) => {
+            $('<strong>').text(decode(group.subject) || decode(group.jid)).appendTo($row);
+            $('<p>').text(decode(group.jid) + ' · Members: ' + (group.participants ?? '—')).appendTo($row);
+            const $actions = $('<div class="bridge-row">').appendTo($row);
+            resultButton($actions, 'Message', () => composeFor(decode(group.jid)));
+            resultButton($actions, 'Manage', () => {
+                $('#wab-group-id').val(decode(group.jid)).focus();
+                $('#wab-group-operation').val('info').trigger('change');
+            });
+        }, 'No groups found.'));
+    });
+    $('#wab-group-create-form').submit(function (event) {
+        event.preventDefault();
+        const subject = $('#wab-group-subject').val().trim();
+        if (!subject || !confirm('Create the WhatsApp group “' + subject + '”?')) return;
+        const members = membersFrom($('#wab-group-members').val());
+        runTool('#wab-group-create', 'group-create', {subject, members}, data => {
+            $('#wab-group-id').val(decode(data.jid));
+            $('#wab-group-create-form')[0].reset();
+            feedback('Group created.', 'success');
+            $('#wab-groups-load').click();
+        });
+    });
+    const memberActions = ['add', 'remove', 'promote', 'demote'];
+    $('#wab-group-operation').change(function () {
+        const labels = {name: 'New name', description: 'Description (blank clears it)'};
+        const label = labels[this.value] || (memberActions.includes(this.value) ? 'Member IDs or phone numbers, separated by commas' : '');
+        $('label[for="wab-group-value"]').text(label);
+        $('#wab-group-value').val('').parent().toggle(!!label);
+        $('#wab-group-value').prop('disabled', !label).prop('required', !!label && this.value !== 'description');
+        $('#wab-group-policy').parent().toggle(['announce', 'locked'].includes(this.value));
+        $('#wab-group-expiry').parent().toggle(this.value === 'ephemeral');
+        $('#wab-group-result').empty();
+    }).trigger('change');
+    $('#wab-group-form').submit(function (event) {
+        event.preventDefault();
+        const jid = $('#wab-group-id').val().trim();
+        const action = $('#wab-group-operation').val();
+        const value = $('#wab-group-value').val().trim();
+        let operation = 'group-update';
+        const payload = {jid};
+        if (!jid) return;
+        if (action === 'info') operation = 'group-info';
+        else if (['invite', 'reset'].includes(action)) {
+            operation = 'group-invite';
+            payload.reset = action === 'reset';
+            if (payload.reset && !confirm('Reset this invite link? The existing link will stop working.')) return;
+        } else if (memberActions.includes(action)) {
+            operation = 'group-members';
+            payload.action = action;
+            payload.members = membersFrom(value);
+            if (!payload.members.length || !confirm('Apply this member change to ' + jid + '?')) return;
+        } else if (action === 'name') payload.subject = value;
+        else if (action === 'description') payload.description = value;
+        else if (action === 'ephemeral') payload.ephemeral_secs = Number($('#wab-group-expiry').val());
+        else payload[action] = $('#wab-group-policy').val() === 'true';
+        const $out = $('#wab-group-result').empty();
+        runTool('#wab-group-submit', operation, payload, data => {
+            if (data.invite_link) {
+                $('<input class="form-control" readonly aria-label="Group invite link">').val(decode(data.invite_link)).appendTo($out);
+            } else if (operation === 'group-info') {
+                $('<strong>').text(decode(data.subject) || jid).appendTo($out);
+                $('<p>').text(decode(data.description)).appendTo($out);
+                $('<p>').text((data.announce ? 'Admins send messages' : 'All members send messages') + ' · ' +
+                    (data.locked ? 'Admins edit group info' : 'All members edit group info') + ' · ' +
+                    'Disappearing messages: ' + (data.ephemeral_secs ? data.ephemeral_secs / 3600 + ' hours' : 'off')).appendTo($out);
+                const $members = $('<ul>').appendTo($out);
+                for (const member of data.participants || []) {
+                    $('<li>').text(decode(member.jid) + (member.admin ? ' · ' + decode(member.admin) : '')).appendTo($members);
+                }
+            } else if (operation === 'group-members') {
+                renderResults($out, data.results || [], (item, $row) => {
+                    $row.text(decode(item.jid) + ' · ' + (item.ok ? 'Updated' : 'Failed: ' + decode(item.error)));
+                }, 'No member results returned.');
+            } else {
+                $out.text('Updated: ' + (data.applied || []).join(', '));
+            }
+        });
+    });
+
+    let selectedMessage = null;
+    $('#wab-history-form').submit(function (event) {
+        event.preventDefault();
+        const chat = $('#wab-history-chat').val().trim();
+        runTool('#wab-history-load', 'messages', {chat}, data => {
+            selectedMessage = null;
+            $('#wab-message-action-form').hide();
+            renderResults('#wab-history-list', data.messages || [], (msg, $row) => {
+                $('<strong>').text(decode(msg.sender) + ' · ' + new Date(Number(msg.ts) * 1000).toLocaleString()).appendTo($row);
+                $('<p>').text(decode(msg.text) || decode(msg.type)).appendTo($row);
+                $('<p class="bridge-hint">').text('Chat: ' + decode(msg.chat)).appendTo($row);
+                resultButton($row, 'Message actions', () => {
+                    selectedMessage = msg;
+                    $('#wab-message-selected').text('Selected message in ' + decode(msg.chat));
+                    $('#wab-message-operation option[value="edit"]').prop('disabled', !msg.from_me || msg.type !== 'text');
+                    $('#wab-message-operation option[value="revoke"]').prop('disabled', !msg.from_me);
+                    $('#wab-message-operation').val('reaction').trigger('change');
+                    $('#wab-message-action-form').show();
+                    $('#wab-message-operation').focus();
+                });
+            }, 'No stored messages for this view.');
+        });
+    });
+    $('#wab-message-operation').change(function () {
+        const labels = {reaction: 'Emoji (blank removes your reaction)', forward: 'Forward to', edit: 'New message text'};
+        const label = labels[this.value];
+        $('label[for="wab-message-value"]').text(label || '');
+        $('#wab-message-value').val('').prop('required', ['forward', 'edit'].includes(this.value)).parent().toggle(!!label);
+    });
+    $('#wab-message-action-form').submit(function (event) {
+        event.preventDefault();
+        if (!selectedMessage) return;
+        const {chat, sender, from_me, msg_id} = selectedMessage;
+        const action = $('#wab-message-operation').val(), value = $('#wab-message-value').val().trim();
+        const payload = {chat: decode(chat), to: decode(chat), sender: decode(sender), msg_id: decode(msg_id), from_me};
+        if (action === 'reaction') payload.emoji = value;
+        else if (action === 'forward') {
+            if (!confirm('Forward this message to ' + value + '?')) return;
+            payload.to = value;
+        } else if (action === 'edit') payload.text = value;
+        else if (action === 'revoke' && !confirm('Delete this message for everyone in the chat?')) return;
+        runTool('#wab-message-action', action, payload, () => {
+            feedback('Message action completed.', 'success');
+            if (['edit', 'revoke'].includes(action)) $('#wab-message-action-form').hide();
+        });
+    });
+
+    let agentTokenRequest = 0;
+    function clearAgentToken() {
+        agentTokenRequest++;
+        $('#wab-agent-secret').hide();
+        $('#wab-agent-token').val('').attr('type', 'password');
+        $('#wab-agent-hide').text('Show token');
+    }
+    $tabs.on('shown.bs.tab', clearAgentToken);
+    $(document).on('visibilitychange', () => { if (document.hidden) clearAgentToken(); });
+    $('#wab-agent-form').submit(function (event) {
+        event.preventDefault();
+        clearAgentToken();
+        const request = agentTokenRequest;
+        const name = $('#wab-agent-name').val().trim();
+        const scopes = $('#wab-agent-scope').val().split(' ');
+        runTool('#wab-agent-create', 'agent-create', {name, scopes}, data => {
+            if (request === agentTokenRequest && !document.hidden && $('#wab-tools').hasClass('active')) {
+                $('#wab-agent-token').val(decode(data.agent?.token));
+                $('#wab-agent-secret').show();
+            }
+            $('#wab-agent-name').val('');
+            $('#wab-agents-load').click();
+        });
+    });
+    $('#wab-agent-copy').click(() => copyText($('#wab-agent-token').val(), 'Agent token'));
+    $('#wab-agent-hide').click(function () {
+        const $token = $('#wab-agent-token');
+        const show = $token.attr('type') === 'password';
+        $token.attr('type', show ? 'text' : 'password');
+        $(this).text(show ? 'Hide token' : 'Show token');
+    });
+    $('#wab-agents-load, #wab-clients-load, #wab-approvals-load').click(function () {
+        const type = this.id.split('-')[1];
+        const button = this;
+        runTool(button, type, {}, data => renderResults('#wab-mcp-list', data[type === 'approvals' ? 'pending' : type] || [], (item, $row) => {
+            $('<strong>').text(decode(item.name || item.client_name || item.client_id)).appendTo($row);
+            $('<p>').text(type === 'agents' ? (item.scopes || []).join(', ') + (item.enabled ? '' : ' · Revoked')
+                : type === 'clients' ? 'Active tokens: ' + item.active_tokens
+                : 'Requested: ' + decode(item.scope) + ' · Redirect: ' + decode(item.redirect_uri)).appendTo($row);
+            const $buttons = $('<div class="bridge-row">').appendTo($row);
+            function modify(label, operation, payload) {
+                resultButton($buttons, label, function () {
+                    if (!confirm(label + ' “' + decode(item.name || item.client_name || item.client_id) + '”?')) return;
+                    runTool(this, operation, payload, () => $(button).click());
+                });
+            }
+            if (type === 'approvals') {
+                modify('Approve requested permissions', 'approval', {request_id: item.request_id, decision: 'approve'});
+                modify('Deny', 'approval', {request_id: item.request_id, decision: 'deny'});
+            } else if (type === 'clients') modify('Revoke client', 'client-revoke', {client_id: item.client_id});
+            else if (item.enabled) modify('Revoke token', 'agent-revoke', {name: item.name});
+        }, 'No entries found.'));
     });
 
     function loadLogs() {
@@ -537,6 +777,7 @@ $(function () {
         <li role="presentation" class="active"><a id="tab-overview-link" href="#wab-overview" data-toggle="tab" role="tab" aria-controls="wab-overview" aria-selected="true">{{ lang._('Overview') }}</a></li>
         <li role="presentation"><a id="tab-settings-link" href="#wab-settings" data-toggle="tab" role="tab" aria-controls="wab-settings" aria-selected="false" tabindex="-1">{{ lang._('Settings') }}</a></li>
         <li role="presentation"><a id="tab-api-link" href="#wab-api" data-toggle="tab" role="tab" aria-controls="wab-api" aria-selected="false" tabindex="-1">{{ lang._('API & webhooks') }}</a></li>
+        <li role="presentation"><a id="tab-tools-link" href="#wab-tools" data-toggle="tab" role="tab" aria-controls="wab-tools" aria-selected="false" tabindex="-1">{{ lang._('Tools') }}</a></li>
         <li role="presentation"><a id="tab-logs-link" href="#wab-logs" data-toggle="tab" role="tab" aria-controls="wab-logs" aria-selected="false" tabindex="-1">{{ lang._('Logs') }}</a></li>
     </ul>
     <div id="wab-action-msg" class="bridge-feedback" role="status" aria-live="polite"></div>
@@ -611,6 +852,7 @@ $(function () {
                                             <option value="image">{{ lang._('Image') }}</option>
                                             <option value="video">{{ lang._('Video') }}</option>
                                             <option value="audio">{{ lang._('Audio') }}</option>
+                                            <option value="voice">{{ lang._('Voice note') }}</option>
                                             <option value="document">{{ lang._('Document') }}</option>
                                             <option value="sticker">{{ lang._('Sticker') }}</option>
                                         </select>
@@ -622,6 +864,18 @@ $(function () {
                                     <div>
                                         <label for="wab-media-cap">{{ lang._('Caption (optional)') }}</label>
                                         <input id="wab-media-cap" type="text" class="form-control">
+                                    </div>
+                                    <div style="display:none">
+                                        <label for="wab-media-filename">{{ lang._('File name (optional)') }}</label>
+                                        <input id="wab-media-filename" type="text" class="form-control" maxlength="256">
+                                    </div>
+                                    <div style="display:none">
+                                        <label for="wab-media-duration">{{ lang._('Duration in seconds (optional)') }}</label>
+                                        <input id="wab-media-duration" type="number" class="form-control" min="1" max="4294967295">
+                                    </div>
+                                    <div>
+                                        <label for="wab-media-mime">{{ lang._('Media content type (optional)') }}</label>
+                                        <input id="wab-media-mime" type="text" class="form-control" maxlength="128" placeholder="audio/ogg">
                                     </div>
                                 </div>
                                 <div id="wab-text-fields">
@@ -673,6 +927,8 @@ $(function () {
                         <button id="btn-wab-token" class="btn btn-default">{{ lang._('Show') }}</button>
                         <button id="btn-wab-copy-token" class="btn btn-default">{{ lang._('Copy token') }}</button>
                     </div>
+                    <p class="bridge-hint">{{ lang._('The REST API also supports binary media uploads and downloading media received in the current session.') }}</p>
+                    <button type="button" id="wab-open-tools" class="btn btn-default">{{ lang._('Open WhatsApp tools') }}</button>
                     <p class="bridge-hint">{{ lang._('Use this bearer token for REST and event streams. Keep it private.') }}</p>
                     <dl class="bridge-list bridge-rule bridge-token">
                         <dt>GET</dt><dd>/api/v1/status</dd>
@@ -690,6 +946,121 @@ $(function () {
                         <button class="btn btn-default" data-setting="webhook_url">{{ lang._('Webhook settings') }}</button>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <div id="wab-tools" class="tab-pane" role="tabpanel" aria-labelledby="tab-tools-link">
+            <h4>{{ lang._('WhatsApp tools') }}</h4>
+            <p>{{ lang._('Look up contacts, manage groups and act on messages stored by this bridge.') }}</p>
+            <div class="bridge-fields">
+                <details class="bridge-tool">
+                    <summary>{{ lang._('Contact lookup') }}</summary>
+                    <form id="wab-contact-form" class="bridge-fields bridge-rule">
+                        <div><label for="wab-contact">{{ lang._('Phone number or WhatsApp ID') }}</label><input class="form-control" id="wab-contact" required maxlength="128"></div>
+                        <div>
+                            <label for="wab-contact-operation">{{ lang._('Lookup') }}</label>
+                            <select class="form-control" id="wab-contact-operation">
+                                <option value="contact-check">{{ lang._('Check registration') }}</option>
+                                <option value="contact-info">{{ lang._('Get profile details') }}</option>
+                            </select>
+                        </div>
+                        <div><button id="wab-contact-submit" class="btn btn-default" type="submit">{{ lang._('Look up') }}</button></div>
+                    </form>
+                    <div id="wab-contact-result" class="bridge-results" aria-live="polite"></div>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('Groups') }}</summary>
+                    <button id="wab-groups-load" class="btn btn-default" type="button">{{ lang._('Load groups') }}</button>
+                    <div id="wab-groups-list" class="bridge-results" aria-live="polite"></div>
+                    <form id="wab-group-create-form" class="bridge-fields bridge-rule">
+                        <div><label for="wab-group-subject">{{ lang._('New group name') }}</label><input class="form-control" id="wab-group-subject" required maxlength="100"></div>
+                        <div><label for="wab-group-members">{{ lang._('Initial members') }}</label><input class="form-control" id="wab-group-members" placeholder="+12025550134, +12025550135"></div>
+                        <div><button id="wab-group-create" class="btn btn-default" type="submit">{{ lang._('Create group') }}</button></div>
+                    </form>
+                    <form id="wab-group-form" class="bridge-fields bridge-rule">
+                        <div><label for="wab-group-id">{{ lang._('Group ID') }}</label><input class="form-control" id="wab-group-id" required placeholder="123456789@g.us"></div>
+                        <div>
+                            <label for="wab-group-operation">{{ lang._('Action') }}</label>
+                            <select class="form-control" id="wab-group-operation">
+                                <option value="info">{{ lang._('View group details') }}</option>
+                                <option value="name">{{ lang._('Change name') }}</option>
+                                <option value="description">{{ lang._('Change description') }}</option>
+                                <option value="announce">{{ lang._('Set who can send') }}</option>
+                                <option value="locked">{{ lang._('Set who can edit group info') }}</option>
+                                <option value="ephemeral">{{ lang._('Set disappearing messages') }}</option>
+                                <option value="add">{{ lang._('Add members') }}</option>
+                                <option value="remove">{{ lang._('Remove members') }}</option>
+                                <option value="promote">{{ lang._('Promote members') }}</option>
+                                <option value="demote">{{ lang._('Demote admins') }}</option>
+                                <option value="invite">{{ lang._('Get invite link') }}</option>
+                                <option value="reset">{{ lang._('Reset invite link') }}</option>
+                            </select>
+                        </div>
+                        <div><label for="wab-group-value">{{ lang._('Value') }}</label><input class="form-control" id="wab-group-value" disabled maxlength="1000"></div>
+                        <div>
+                            <label for="wab-group-policy">{{ lang._('Who can act') }}</label>
+                            <select class="form-control" id="wab-group-policy">
+                                <option value="false">{{ lang._('All members') }}</option>
+                                <option value="true">{{ lang._('Admins only') }}</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="wab-group-expiry">{{ lang._('Disappearing messages') }}</label>
+                            <select class="form-control" id="wab-group-expiry">
+                                <option value="0">{{ lang._('Off') }}</option>
+                                <option value="86400">{{ lang._('24 hours') }}</option>
+                                <option value="604800">{{ lang._('7 days') }}</option>
+                                <option value="7776000">{{ lang._('90 days') }}</option>
+                            </select>
+                        </div>
+                        <div><button id="wab-group-submit" class="btn btn-default" type="submit">{{ lang._('Run group action') }}</button></div>
+                    </form>
+                    <div id="wab-group-result" class="bridge-results" aria-live="polite"></div>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('Recent messages') }}</summary>
+                    <p>{{ lang._('Browse up to 50 messages retained by the bridge. Enter a chat ID to narrow the list.') }}</p>
+                    <form id="wab-history-form" class="bridge-fields bridge-rule">
+                        <div><label for="wab-history-chat">{{ lang._('Chat ID (optional)') }}</label><input class="form-control" id="wab-history-chat" maxlength="128"></div>
+                        <div><button id="wab-history-load" class="btn btn-default" type="submit">{{ lang._('Load messages') }}</button></div>
+                    </form>
+                    <div id="wab-history-list" class="bridge-results" aria-live="polite"></div>
+                    <form id="wab-message-action-form" class="bridge-fields bridge-rule" style="display:none">
+                        <div id="wab-message-selected" class="bridge-results" aria-live="polite"></div>
+                        <div>
+                            <label for="wab-message-operation">{{ lang._('Message action') }}</label>
+                            <select class="form-control" id="wab-message-operation">
+                                <option value="reaction">{{ lang._('React or remove reaction') }}</option>
+                                <option value="forward">{{ lang._('Forward') }}</option>
+                                <option value="read">{{ lang._('Mark chat read') }}</option>
+                                <option value="typing">{{ lang._('Send typing indicator') }}</option>
+                                <option value="edit">{{ lang._('Edit sent text') }}</option>
+                                <option value="revoke">{{ lang._('Delete sent message for everyone') }}</option>
+                            </select>
+                        </div>
+                        <div><label for="wab-message-value">{{ lang._('Value') }}</label><input class="form-control" id="wab-message-value" maxlength="4096"></div>
+                        <div><button id="wab-message-action" class="btn btn-default" type="submit">{{ lang._('Run message action') }}</button></div>
+                    </form>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('AI agent credentials') }}</summary>
+                    <p>{{ lang._('Enable MCP in Settings before managing tokens or approving OAuth clients.') }}</p>
+                    <div class="bridge-row"><button id="wab-agents-load" class="btn btn-default" type="button">{{ lang._('Load agent tokens') }}</button> <button id="wab-clients-load" class="btn btn-default" type="button">{{ lang._('Load OAuth clients') }}</button> <button id="wab-approvals-load" class="btn btn-default" type="button">{{ lang._('Load approval requests') }}</button></div>
+                    <div id="wab-mcp-list" class="bridge-results" aria-live="polite"></div>
+                    <form id="wab-agent-form" class="bridge-fields bridge-rule">
+                        <div><label for="wab-agent-name">{{ lang._('Agent name') }}</label><input class="form-control" id="wab-agent-name" required maxlength="64"></div>
+                        <div>
+                            <label for="wab-agent-scope">{{ lang._('Permissions') }}</label>
+                            <select class="form-control" id="wab-agent-scope">
+                                <option value="read">{{ lang._('Read') }}</option>
+                                <option value="read send">{{ lang._('Read and send') }}</option>
+                                <option value="read send admin">{{ lang._('Read, send and administer') }}</option>
+                            </select>
+                        </div>
+                        <div><button id="wab-agent-create" class="btn btn-default" type="submit">{{ lang._('Create agent token') }}</button></div>
+                    </form>
+                    <div id="wab-agent-secret" class="bridge-fields" style="display:none"><div><label for="wab-agent-token">{{ lang._('New agent token') }}</label><input class="form-control" id="wab-agent-token" readonly autocomplete="off" type="password"></div><div class="bridge-row"><button id="wab-agent-copy" class="btn btn-default" type="button">{{ lang._('Copy token') }}</button> <button id="wab-agent-hide" class="btn btn-default" type="button">{{ lang._('Hide token') }}</button></div><p class="bridge-hint">{{ lang._('Copy this token now. It is only returned when created.') }}</p></div>
+                </details>
             </div>
         </div>
 

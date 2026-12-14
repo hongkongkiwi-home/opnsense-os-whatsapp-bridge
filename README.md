@@ -82,6 +82,10 @@ Remove the package via **System → Firmware → Plugins** or `pkg remove os-wha
 3. Once connected, use **Overview** to send text or media. **Unlink account** clears the saved session after confirmation.
 4. Use **API & webhooks → Copy token** to get the API token without displaying it. Configure the webhook in **Settings**, then send a test event from **API & webhooks**. Check **Logs** if the bridge cannot connect.
 
+The **Tools** tab has phone-number lookup, group creation and administration, and actions for messages retained by the bridge. Forwarding depends on the current daemon session. To set up an MCP client, enable MCP in **Settings** and use **Tools → AI agent credentials** to create a token or review OAuth requests.
+
+In **Overview → Send a message**, select **Media** for attachments and voice notes by URL. WhatsApp voice and video calls are outside the bridge's current API. File uploads and received-media downloads use the API below.
+
 ## REST API
 
 Base URL: `http://<router-ip>:9510` — all `/api/v1/*` endpoints need `Authorization: Bearer <token>` (the `?token=` query fallback is accepted on the SSE `/api/v1/events` endpoint only, for EventSource clients that cannot set headers).
@@ -218,7 +222,7 @@ The client gets a `401` challenge, opens the OAuth flow, and the request appears
 | MCP Base URL | empty | External URL for OAuth discovery behind a proxy/hostname |
 | Skip history sync | on | Don't backfill chat history after pairing (lighter) |
 | Message retention | `500` | Received-message ring buffer size (`10`–`100000`) |
-| Log level | `info` | `error` / `warn` / `info` / `debug` |
+| Log level | `info` | `error` / `warn` / `info` / `debug` / `trace` |
 
 ## Development
 
