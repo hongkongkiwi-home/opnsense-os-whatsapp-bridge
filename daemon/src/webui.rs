@@ -1,4 +1,9 @@
 //! Embedded single-page web UI (self-contained, no external assets).
+//!
+//! A state-driven pairing wizard: idle → QR scan → pairing code → connected,
+//! with live countdowns, auto QR refresh, live event feed (SSE), message log
+//! and a test sender. NOTE: rendered inside a Rust r#"…"# raw string — never
+//! place a double-quote immediately before a '#' in the HTML/JS below.
 
 pub const HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -7,159 +12,539 @@ pub const HTML: &str = r#"<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WhatsApp Bridge</title>
 <style>
-:root { --bg:#0f172a; --card:#1e293b; --line:#334155; --fg:#e2e8f0; --muted:#94a3b8; --ok:#22c55e; --err:#ef4444; --warn:#f59e0b; --accent:#38bdf8; }
-* { box-sizing:border-box; }
-body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif; }
-.wrap { max-width:960px; margin:0 auto; padding:24px 16px 48px; }
-h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:15px; margin:0 0 10px; color:var(--accent); }
-.sub { color:var(--muted); font-size:12.5px; margin-bottom:20px; }
-.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
-.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
-.kv { display:flex; flex-direction:column; gap:2px; }
-.k { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:700; }
-.v { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; word-break:break-all; }
-.pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700; }
-.pill.ok { background:rgba(34,197,94,.15); color:var(--ok); border:1px solid rgba(34,197,94,.4); }
-.pill.err { background:rgba(239,68,68,.15); color:var(--err); border:1px solid rgba(239,68,68,.4); }
-.pill.warn { background:rgba(245,158,11,.15); color:var(--warn); border:1px solid rgba(245,158,11,.4); }
-.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px; }
-input,button { font:inherit; }
-input { background:#0f172a; border:1px solid var(--line); color:var(--fg); border-radius:8px; padding:8px 10px; min-width:200px; }
-button { background:#2563eb; border:none; color:#fff; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; }
-button.ghost { background:transparent; border:1px solid var(--line); color:var(--fg); }
-button.danger { background:#dc2626; }
-button:disabled { opacity:.5; cursor:not-allowed; }
-#qr { background:#fff; border-radius:8px; padding:10px; display:inline-block; }
-#qr svg { display:block; width:220px; height:220px; }
-.pcode { font-family:ui-monospace,monospace; font-size:26px; letter-spacing:.2em; color:var(--accent); font-weight:800; }
-table { width:100%; border-collapse:collapse; font-size:12.5px; }
-td,th { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
-th { color:var(--muted); font-size:11px; text-transform:uppercase; }
-.mono { font-family:ui-monospace,Menlo,monospace; }
-.msg { margin-top:10px; font-size:12.5px; color:var(--muted); min-height:18px; }
-.token-row { display:flex; gap:8px; }
-label { font-size:12px; color:var(--muted); }
+:root{
+  --bg:#070d1a; --bg2:#0b1424; --card:#101a2e; --card2:#15213a; --line:#22314f;
+  --fg:#e6edf7; --muted:#8aa0bf; --dim:#5b6f8d;
+  --ok:#34d399; --err:#f87171; --warn:#fbbf24; --accent:#4cc9f0; --brand:#3b82f6;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{
+  background:radial-gradient(1200px 600px at 80% -10%, #12233f 0%, var(--bg) 55%) fixed, var(--bg);
+  color:var(--fg);
+  font:14px/1.55 ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  -webkit-font-smoothing:antialiased;
+  min-height:100vh;
+}
+.wrap{max-width:1020px;margin:0 auto;padding:28px 18px 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;font-size:22px;
+  background:linear-gradient(135deg,#25D366,#128C7E);box-shadow:0 6px 18px rgba(37,211,102,.25)}
+.brand h1{font-size:19px;margin:0;letter-spacing:.2px}
+.brand .sub{color:var(--muted);font-size:12px;margin-top:2px}
+.head-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid transparent}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:currentColor;position:relative}
+.pill.ok{background:rgba(52,211,153,.12);color:var(--ok);border-color:rgba(52,211,153,.35)}
+.pill.warn{background:rgba(251,191,36,.12);color:var(--warn);border-color:rgba(251,191,36,.35)}
+.pill.err{background:rgba(248,113,113,.12);color:var(--err);border-color:rgba(248,113,113,.35)}
+.pill.off{background:rgba(138,160,191,.1);color:var(--muted);border-color:rgba(138,160,191,.3)}
+.pill.ok .dot::after{content:'';position:absolute;inset:-4px;border-radius:50%;background:currentColor;opacity:.35;animation:pulse 1.6s ease-out infinite}
+@keyframes pulse{0%{transform:scale(.5);opacity:.5}100%{transform:scale(1.6);opacity:0}}
+.card{background:linear-gradient(180deg,var(--card) 0%,var(--bg2) 100%);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 8px 24px rgba(2,6,17,.35)}
+.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);margin:0 0 14px;display:flex;align-items:center;gap:8px}
+.card h2 .badge{font-size:10px;background:var(--card2);border:1px solid var(--line);color:var(--dim);border-radius:6px;padding:1px 7px;letter-spacing:.06em}
+.hero{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.hero .big{font-size:22px;font-weight:800;letter-spacing:.2px}
+.hero .phone{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--accent);font-size:16px;font-weight:700}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:16px}
+.stat{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.stat .k{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);font-weight:800;margin-bottom:3px}
+.stat .v{font-size:13.5px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.steps{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+.step{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim);padding:5px 12px;border-radius:999px;border:1px dashed var(--line)}
+.step .n{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;background:var(--card2);font-size:11px;font-weight:800;border:1px solid var(--line)}
+.step.active{color:var(--accent);border-color:rgba(76,201,240,.4);border-style:solid}
+.step.active .n{background:rgba(76,201,240,.15);color:var(--accent);border-color:rgba(76,201,240,.4)}
+.step.done{color:var(--ok);border-color:rgba(52,211,153,.35);border-style:solid}
+.step.done .n{background:rgba(52,211,153,.15);color:var(--ok);border-color:rgba(52,211,153,.4)}
+.qrbox{display:flex;gap:22px;align-items:flex-start;flex-wrap:wrap}
+.qrpanel{background:#fff;border-radius:18px;padding:14px;position:relative;box-shadow:0 10px 30px rgba(2,6,17,.5)}
+.qrpanel svg{display:block;width:216px;height:216px}
+.qr-corner{position:absolute;width:22px;height:22px;border:3px solid var(--brand);border-radius:4px}
+.qr-corner.tl{top:-3px;left:-3px;border-right:none;border-bottom:none;border-radius:12px 0 0 0}
+.qr-corner.tr{top:-3px;right:-3px;border-left:none;border-bottom:none;border-radius:0 12px 0 0}
+.qr-corner.bl{bottom:-3px;left:-3px;border-right:none;border-top:none;border-radius:0 0 0 12px}
+.qr-corner.br{bottom:-3px;right:-3px;border-left:none;border-top:none;border-radius:0 0 12px 0}
+.count{position:relative;height:6px;background:var(--card2);border-radius:999px;overflow:hidden;margin:10px 0 6px}
+.count i{position:absolute;inset:0;background:linear-gradient(90deg,var(--accent),#3b82f6);border-radius:999px;transform-origin:left;transition:transform .3s linear}
+.hint{color:var(--muted);font-size:12.5px}
+.hint b{color:var(--fg)}
+.hint ol{margin:8px 0 0;padding-left:18px;display:grid;gap:4px}
+.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:44px;font-weight:800;letter-spacing:.14em;color:var(--accent);text-shadow:0 0 24px rgba(76,201,240,.35);user-select:all;cursor:pointer}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+input{background:#0a1120;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:9px 12px;font:inherit;min-width:190px}
+input:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px rgba(59,130,246,.18)}
+button{font:inherit;font-weight:700;border:none;border-radius:10px;padding:9px 16px;cursor:pointer;background:linear-gradient(135deg,#3b82f6,#2563eb);color:#fff;transition:.15s;box-shadow:0 4px 14px rgba(37,99,235,.3)}
+button:hover{filter:brightness(1.12)}
+button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--fg);box-shadow:none}
+button.danger{background:linear-gradient(135deg,#ef4444,#dc2626);box-shadow:0 4px 14px rgba(220,38,38,.3)}
+button.big{padding:13px 26px;font-size:15px;border-radius:12px}
+.banner{border-radius:12px;padding:10px 14px;font-size:13px;margin-top:12px;display:none}
+.banner.err{background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.35);color:var(--err)}
+.banner.ok{background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.35);color:var(--ok)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:760px){.grid2{grid-template-columns:1fr}}
+.feed{max-height:240px;overflow:auto;display:grid;gap:6px}
+.msgrow{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:baseline;padding:8px 10px;background:var(--card2);border:1px solid var(--line);border-radius:10px;font-size:12.5px}
+.msgrow .who{font-weight:700}
+.msgrow .who.me{color:var(--ok)}
+.msgrow .txt{color:var(--muted);overflow-wrap:anywhere}
+.msgrow .when{color:var(--dim);font-size:11px;white-space:nowrap}
+.tag{font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;padding:2px 7px;border-radius:6px;background:var(--card2);border:1px solid var(--line);color:var(--muted)}
+.tag.err{color:var(--err);border-color:rgba(248,113,113,.35)}
+.tag.ok{color:var(--ok);border-color:rgba(52,211,153,.35)}
+.tag.warn{color:var(--warn);border-color:rgba(251,191,36,.35)}
+.log{max-height:200px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--muted);display:grid;gap:3px}
+.log .ln{display:flex;gap:8px}
+.log .t{color:var(--dim);flex-shrink:0}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.toasts{position:fixed;right:18px;bottom:18px;display:grid;gap:8px;z-index:50}
+.toast{background:var(--card2);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:10px 14px;font-size:13px;box-shadow:0 10px 30px rgba(2,6,17,.5);animation:slidein .2s ease-out;max-width:340px}
+.toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--err)} .toast.warn{border-left-color:var(--warn)}
+@keyframes slidein{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+.sk{color:var(--dim)}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:rot .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes rot{to{transform:rotate(360deg)}}
+footer{color:var(--dim);font-size:11.5px;margin-top:26px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+footer a{color:var(--muted)}
+.hidden{display:none!important}
+.tokenbox{max-width:430px;margin:40px auto}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px;font-weight:600}
+.divider{height:1px;background:var(--line);margin:14px 0}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>WhatsApp Bridge</h1>
-  <div class="sub">os-whatsapp-bridge &middot; OPNsense daemon &middot; powered by whatsapp-rust</div>
-
-  <div class="card">
-    <h2>Connection</h2>
-    <div id="status-pill" class="pill err">checking…</div>
-    <div class="grid" style="margin-top:12px" id="status-grid"></div>
-  </div>
-
-  <div class="card">
-    <h2>Pair a device</h2>
-    <div class="grid">
+  <header>
+    <div class="brand">
+      <div class="logo">&#128172;</div>
       <div>
-        <label>QR code (WhatsApp → Linked devices → Link a device)</label>
-        <div class="row"><div id="qr"></div></div>
-        <div class="row">
-          <button id="btn-qr">Start / refresh QR</button>
-          <span id="qr-exp" class="mono"></span>
-        </div>
-      </div>
-      <div>
-        <label>…or link with a phone-number code</label>
-        <div class="row"><input id="phone" placeholder="+64211234567"></div>
-        <div class="row">
-          <button id="btn-code">Get pairing code</button>
-          <button id="btn-cancel" class="ghost">Cancel</button>
-        </div>
-        <div class="row"><span id="pcode" class="pcode"></span></div>
-        <div class="row">
-          <button id="btn-logout" class="danger">Unlink device</button>
-        </div>
+        <h1>WhatsApp Bridge</h1>
+        <div class="sub">os-whatsapp-bridge &middot; daemon <span id="ver" class="mono">—</span></div>
       </div>
     </div>
-  </div>
-
-  <div class="card">
-    <h2>Send a test message</h2>
-    <div class="row">
-      <input id="to" placeholder="+64211234567 or group jid">
-      <input id="text" placeholder="Hello from your router" style="flex:1">
-      <button id="btn-send">Send</button>
+    <div class="head-right">
+      <span id="hero-pill" class="pill off"><span class="dot"></span><span id="hero-text">connecting…</span></span>
+      <button class="ghost" id="btn-logout" style="display:none">&#128279; Unlink</button>
     </div>
-  </div>
+  </header>
 
-  <div class="card">
-    <h2>Recent messages</h2>
-    <table><thead><tr><th>Time</th><th>Chat</th><th>Sender</th><th>Type</th><th>Text</th></tr></thead>
-    <tbody id="msgs"><tr><td colspan="5">—</td></tr></tbody></table>
-  </div>
-
-  <div class="card">
-    <h2>API token</h2>
-    <div class="token-row">
-      <input id="token" type="password" placeholder="api token (stored locally in your browser)">
-      <button id="btn-token" class="ghost">Save</button>
+  <!-- token gate -->
+  <div class="card tokenbox hidden" id="tokenbox">
+    <h2>API token required</h2>
+    <label for="token">Paste the bridge API token</label>
+    <div class="row" style="margin-top:0">
+      <input id="token" type="password" placeholder="token from /var/db/whatsapp-bridge/api-token" style="flex:1;min-width:0">
+      <button id="btn-token">Unlock</button>
     </div>
-    <div class="msg">The token lives in <span class="mono">WHATSAPP_DATA_DIR/api-token</span> on the router. Requests use <span class="mono">Authorization: Bearer &lt;token&gt;</span>.</div>
+    <p class="hint" style="margin-top:10px">The token is generated on first daemon start. On the firewall:
+    <span class="mono">cat WHATSAPP_DATA_DIR/api-token</span>, or reveal it in Services → WhatsApp Bridge.</p>
+    <div class="banner err" id="token-err"></div>
   </div>
 
-  <div id="note" class="msg"></div>
+  <div id="app">
+    <!-- hero -->
+    <div class="card">
+      <div class="hero">
+        <div>
+          <div id="hero-big" class="big sk">Connecting…</div>
+          <div style="margin-top:4px"><span id="hero-phone" class="phone"></span></div>
+        </div>
+        <div style="margin-left:auto"></div>
+        <div class="stats" style="margin-top:0;flex:1;min-width:280px">
+          <div class="stat"><div class="k">Device</div><div class="v" id="st-device">—</div></div>
+          <div class="stat"><div class="k">Uptime</div><div class="v" id="st-uptime">—</div></div>
+          <div class="stat"><div class="k">Messages</div><div class="v" id="st-msgs">—</div></div>
+          <div class="stat"><div class="k">Webhook</div><div class="v" id="st-webhook">—</div></div>
+        </div>
+      </div>
+      <div id="pair-error" class="banner err"></div>
+    </div>
+
+    <!-- pairing wizard -->
+    <div class="card" id="card-pairing">
+      <h2>Pair a device <span class="badge">one-time</span></h2>
+      <div class="steps">
+        <div class="step" id="step1"><span class="n">1</span> Generate QR or code</div>
+        <div class="step" id="step2"><span class="n">2</span> Approve on phone</div>
+        <div class="step" id="step3"><span class="n">3</span> Connected</div>
+      </div>
+
+      <div id="pair-idle">
+        <p class="hint">Link your WhatsApp account as a <b>companion device</b> of this router, the same
+        way WhatsApp Web does. Choose a method below — both run in parallel, first one wins.</p>
+        <div class="row" style="align-items:stretch">
+          <button class="big" id="btn-qr-start">&#128247; Pair with QR code</button>
+          <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:260px">
+            <input id="phone" placeholder="+64 21 234 5678" style="flex:1;min-width:0">
+            <button class="ghost" id="btn-code-get">Pairing code</button>
+          </div>
+        </div>
+        <p class="hint" style="margin-top:10px">No camera handy? Enter your phone number and type the 8-character
+        code into <b>WhatsApp → Linked devices → Link with phone number</b>.</p>
+      </div>
+
+      <div id="pair-qr" class="hidden">
+        <div class="qrbox">
+          <div class="qrpanel">
+            <div class="qr-corner tl"></div><div class="qr-corner tr"></div>
+            <div class="qr-corner bl"></div><div class="qr-corner br"></div>
+            <div id="qr"></div>
+          </div>
+          <div style="flex:1;min-width:240px">
+            <div class="hint">
+              <b>On your phone:</b>
+              <ol>
+                <li>Open <b>WhatsApp</b> → <b>Settings</b> → <b>Linked devices</b></li>
+                <li>Tap <b>Link a device</b></li>
+                <li>Point the camera at this code</li>
+              </ol>
+            </div>
+            <div class="count"><i id="qr-bar"></i></div>
+            <div class="hint">Code refreshes automatically &middot; <span id="qr-exp" class="mono"></span></div>
+            <div class="row">
+              <button class="ghost" id="btn-qr-refresh">&#8635; New code</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="pair-code" class="hidden">
+        <p class="hint"><b>On your phone:</b> WhatsApp → <b>Linked devices</b> → <b>Link with phone number</b>,
+        then enter this code:</p>
+        <div class="row" style="margin:14px 0 4px">
+          <div class="code" id="code" title="click to copy">—————­———</div>
+          <button class="ghost" id="btn-code-copy">Copy</button>
+        </div>
+        <div class="count"><i id="code-bar"></i></div>
+        <div class="hint">Valid for <span id="code-exp" class="mono"></span> &middot; <button class="ghost" id="btn-code-cancel" style="padding:5px 12px;font-size:12px">Cancel</button></div>
+      </div>
+
+      <div id="pair-wait" class="hidden" style="margin-top:14px">
+        <span class="spin"></span><span class="hint">Waiting for your phone to approve the link…</span>
+      </div>
+    </div>
+
+    <!-- send test -->
+    <div class="card" id="card-send">
+      <h2>Send a test message</h2>
+      <div class="row" style="margin-top:0">
+        <input id="to" placeholder="+64 21 234 5678 or 123456789@g.us" style="flex:1;min-width:220px">
+        <input id="text" placeholder="Hello from your router" style="flex:2;min-width:220px">
+        <button id="btn-send">&#10148; Send</button>
+      </div>
+      <p class="hint" style="margin-top:8px">Bare numbers go to individual chats; group IDs end in <span class="mono">@g.us</span>.
+      Full API: <span class="mono">/api/v1/send/text</span>, <span class="mono">/api/v1/send/media</span> (docs in the repo README).</p>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>Recent messages <span class="badge" id="msg-count">0</span></h2>
+        <div class="feed" id="msgs"><div class="hint">No messages received yet.</div></div>
+      </div>
+      <div class="card">
+        <h2>Live events <span class="badge">SSE</span></h2>
+        <div class="log" id="log"><div class="ln"><span class="t">—</span><span>waiting for events…</span></div></div>
+      </div>
+    </div>
+
+    <footer>
+      <span>whatsappbridge-daemon <span class="mono" id="ver2"></span></span>
+      <span>API base <span class="mono" id="api-base"></span></span>
+      <span>powered by whatsapp-rust</span>
+      <span style="margin-left:auto">Unofficial client — may violate Meta ToS</span>
+    </footer>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
 </div>
-<script>
-const $ = (id) => document.getElementById(id);
-const esc = (s) => (s ?? '').toString().replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let token = localStorage.getItem('wab_token') || '';
-$('token').value = token;
 
-function note(text) { $('note').textContent = text || ''; }
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem('wab-token') || '';
+let lastStatus = null;
+let qrExpiresAt = 0, codeExpiresAt = 0;
+let es = null;
+
+const esc = (s) => (s ?? '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const now = () => Date.now();
+const hhmmss = (ts) => new Date(ts).toLocaleTimeString();
+
+function toast(text, kind) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (kind || '');
+  el.textContent = text;
+  $('toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 3800);
+  setTimeout(() => el.remove(), 4200);
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', ...(opts.headers || {}) },
-  });
-  const data = await res.json().catch(() => ({ ok: false, error: 'invalid response' }));
-  if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
+  const res = await fetch(path, Object.assign({}, opts, {
+    headers: Object.assign({ 'Authorization': 'Bearer ' + token }, opts.headers || {})
+  }));
+  if (res.status === 401) { showTokenGate('Invalid or missing token.'); throw new Error('unauthorized'); }
+  const data = await res.json().catch(() => ({ ok: false, error: res.status + ' ' + res.statusText }));
   return data;
 }
 
-$('btn-token').onclick = () => { token = $('token').value.trim(); localStorage.setItem('wab_token', token); note('token saved'); refresh(); };
+function showTokenGate(err) {
+  $('tokenbox').classList.remove('hidden');
+  $('app').classList.add('hidden');
+  if (err) { $('token-err').textContent = err; $('token-err').style.display = 'block'; }
+  $('token').focus();
+}
 
-async function refresh() {
+$('btn-token').onclick = () => {
+  token = $('token').value.trim();
+  if (!token) return;
+  localStorage.setItem('wab-token', token);
+  $('tokenbox').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  refreshAll(); connectSse();
+};
+
+function setHero(kind, text) {
+  const pill = $('hero-pill');
+  pill.className = 'pill ' + kind;
+  $('hero-text').textContent = text;
+}
+
+function setSteps(n) {
+  ['step1','step2','step3'].forEach((id, i) => {
+    const el = $(id);
+    el.className = 'step' + (i + 1 < n ? ' done' : i + 1 === n ? ' active' : '');
+    if (i + 1 < n) el.querySelector('.n').textContent = '✓';
+    else el.querySelector('.n').textContent = String(i + 1);
+  });
+}
+
+let phase = 'idle'; // idle | qr | code | connected | wait
+
+function renderPairing(s) {
+  const sess = s.session || {};
+  const pairing = s.pairing || {};
+  const loggedIn = !!sess.logged_in;
+  $('card-pairing').style.display = loggedIn ? 'none' : '';
+  $('card-send').style.display = loggedIn ? '' : 'none';
+  $('btn-logout').style.display = loggedIn ? '' : 'none';
+  $('pair-error').style.display = pairing.last_error ? 'block' : 'none';
+  $('pair-error').textContent = pairing.last_error || '';
+
+  if (loggedIn) {
+    phase = 'connected';
+    setSteps(3);
+    $('pair-idle').classList.add('hidden');
+    $('pair-qr').classList.add('hidden');
+    $('pair-code').classList.add('hidden');
+    $('pair-wait').classList.add('hidden');
+    return;
+  }
+  if (pairing.code_active) {
+    phase = 'code';
+    setSteps(2);
+    $('pair-idle').classList.add('hidden');
+    $('pair-qr').classList.toggle('hidden', !pairing.qr_active);
+    $('pair-code').classList.remove('hidden');
+    $('pair-wait').classList.add('hidden');
+    codeExpiresAt = now() + (pairing.pair_code_expires_secs || 0) * 1000;
+    $('code').textContent = formatCode(pairing.pair_code || '');
+    return;
+  }
+  if (pairing.qr_active) {
+    phase = 'qr';
+    setSteps(2);
+    $('pair-idle').classList.add('hidden');
+    $('pair-qr').classList.remove('hidden');
+    $('pair-code').classList.add('hidden');
+    $('pair-wait').classList.add('hidden');
+    qrExpiresAt = now() + (pairing.qr_expires_secs || 0) * 1000;
+    return;
+  }
+  phase = 'idle';
+  setSteps(1);
+  $('pair-idle').classList.remove('hidden');
+  $('pair-qr').classList.add('hidden');
+  $('pair-code').classList.add('hidden');
+  $('pair-wait').classList.add('hidden');
+  $('pair-idle').style.opacity = '.99';
+}
+
+function formatCode(code) {
+  return code.replace(/(.{4})(?=.)/g, '$1\u2009');
+}
+
+function renderStatus(s) {
+  lastStatus = s;
+  const sess = s.session || {};
+  $('ver').textContent = 'v' + s.version;
+  $('ver2').textContent = 'v' + s.version;
+  $('api-base').textContent = location.host;
+  $('st-device').textContent = s.device_name || '—';
+  $('st-uptime').textContent = Math.round((s.uptime_secs || 0) / 60) + ' min';
+  $('st-msgs').textContent = s.stored_messages != null ? s.stored_messages : '—';
+  $('st-webhook').textContent = s.webhook_enabled ? 'enabled' : 'disabled';
+  $('msg-count').textContent = s.stored_messages || 0;
+
+  const loggedIn = !!sess.logged_in, conn = !!sess.socket_connected;
+  if (loggedIn && conn) setHero('ok', 'Connected');
+  else if (loggedIn) setHero('warn', 'Reconnecting…');
+  else if (phase === 'qr' || phase === 'code' || phase === 'wait') setHero('warn', 'Waiting to pair');
+  else setHero('err', 'Not paired');
+
+  $('hero-phone').textContent = sess.phone || (loggedIn ? '' : '');
+  $('hero-big').classList.remove('sk');
+  $('hero-big').textContent = loggedIn ? 'Linked to WhatsApp' : 'Not linked yet';
+  renderPairing(s);
+}
+
+function renderQr(data) {
+  if (!(data && data.ok && data.active)) return;
+  qrExpiresAt = now() + (data.expires_secs || 0) * 1000;
+  $('qr').innerHTML = data.qr_svg || '';
+}
+
+async function refreshStatus() {
   try {
     const s = await api('/api/v1/status');
-    const pill = $('status-pill');
-    if (s.logged_in && s.connected) { pill.className = 'pill ok'; pill.textContent = 'connected'; }
-    else if (s.logged_in) { pill.className = 'pill warn'; pill.textContent = 'reconnecting'; }
-    else if (s.pairing && (s.pairing.qr_active || s.pairing.code_active)) { pill.className = 'pill warn'; pill.textContent = 'waiting to pair'; }
-    else { pill.className = 'pill err'; pill.textContent = 'not paired'; }
-    $('status-grid').innerHTML = [
-      ['Phone', s.phone || '—'], ['Device', s.device_name], ['Uptime', Math.round(s.uptime_secs) + 's'],
-      ['Version', s.version], ['Stored msgs', s.stored_messages], ['Webhook', s.webhook],
-    ].map(([k, v]) => `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join('');
-    if (s.pairing && s.pairing.qr_active && s.pairing.qr_svg) { $('qr').innerHTML = s.pairing.qr_svg; $('qr-exp').textContent = 'expires in ' + s.pairing.qr_expires_secs + 's'; }
-    else if (!(s.pairing && s.pairing.qr_active)) { $('qr').innerHTML = ''; $('qr-exp').textContent = ''; }
-    $('pcode').textContent = (s.pairing && s.pairing.code_active) ? s.pairing.pair_code : '';
-  } catch (e) { note('status: ' + e.message); }
+    if (!s || !s.ok) return;
+    renderStatus(s);
+  } catch (e) { if (e.message !== 'unauthorized') toast('status: ' + e.message, 'err'); }
 }
 
-async function loadMsgs() {
+async function refreshQr() {
+  const d = await api('/api/v1/qr');
+  renderQr(d);
+}
+
+async function refreshMessages() {
+  const d = await api('/api/v1/messages?limit=25');
+  if (!d.ok) return;
+  const box = $('msgs');
+  if (!d.messages.length) { box.innerHTML = '<div class="hint">No messages received yet.</div>'; return; }
+  box.innerHTML = d.messages.map(m => `
+    <div class="msgrow">
+      <span class="who ${m.from_me ? 'me' : ''}">${esc(m.from_me ? 'me' : m.sender)}</span>
+      <span class="txt">${esc(m.text || '[' + m.kind + ']')} <span class="tag">${esc(m.kind)}</span></span>
+      <span class="when">${hhmmss(m.ts * 1000)}</span>
+    </div>`).join('');
+}
+
+function tick() {
+  const t = now();
+  const upd = (exp, bar, label) => {
+    if (!exp || exp <= t) {
+      if (exp) { $(bar).style.transform = 'scaleX(0)'; $(label).textContent = 'expired'; }
+      return;
+    }
+    const remainMs = exp - t;
+    const frac = Math.max(0, Math.min(1, remainMs / 60000));
+    $(bar).style.transform = 'scaleX(' + frac + ')';
+    $(label).textContent = 'expires in ' + Math.ceil(remainMs / 1000) + 's';
+  };
+  upd(qrExpiresAt, 'qr-bar', 'qr-exp');
+  upd(codeExpiresAt, 'code-bar', 'code-exp');
+}
+setInterval(tick, 300);
+
+// pollers
+setInterval(refreshStatus, 2500);
+setInterval(() => { if (phase === 'qr') refreshQr(); }, 2000);
+setInterval(() => { if (phase === 'connected') refreshMessages(); }, 5000);
+
+// SSE event feed
+function connectSse() {
+  if (!token || es) return;
+  es = new EventSource('/api/v1/events?token=' + encodeURIComponent(token));
+  es.onmessage = (e) => {
+    try {
+      const v = JSON.parse(e.data);
+      const ln = document.createElement('div');
+      ln.className = 'ln';
+      const kind = v.event || '?';
+      const cls = kind.includes('success') || kind === 'connected' ? 'ok' : kind.includes('error') || kind.includes('out') ? 'err' : 'warn';
+      ln.innerHTML = '<span class="t">' + hhmmss(now()) + '</span><span><span class="tag ' + cls + '">' + esc(kind) + '</span> ' +
+        esc(v.data && v.data.text ? (v.data.sender + ': ' + v.data.text) : '') + '</span>';
+      const log = $('log');
+      log.prepend(ln);
+      while (log.children.length > 150) log.lastChild.remove();
+      if (kind === 'pair_success') toast('Paired successfully!', 'ok');
+      if (kind === 'message') refreshMessages();
+    } catch (_) {}
+  };
+  es.onerror = () => { /* EventSource auto-reconnects */ };
+}
+
+// actions
+$('btn-qr-start').onclick = $('btn-qr-refresh').onclick = async (e) => {
+  e.target.disabled = true;
   try {
-    const d = await api('/api/v1/messages?limit=20');
-    $('msgs').innerHTML = d.messages.length
-      ? d.messages.map((m) => `<tr><td class="mono">${esc(new Date(m.ts * 1000).toLocaleTimeString())}</td><td class="mono">${esc(m.chat)}</td><td class="mono">${esc(m.sender)}${m.from_me ? ' (me)' : ''}</td><td>${esc(m.kind)}</td><td>${esc(m.text)}</td></tr>`).join('')
-      : '<tr><td colspan="5">no messages received yet</td></tr>';
-  } catch (_) {}
+    const d = await api('/api/v1/pair/restart', { method: 'POST' });
+    if (!d.ok) throw new Error(d.error || 'failed');
+    toast('Pairing session started — scan the QR.', 'ok');
+    phase = 'wait';
+    setTimeout(() => { refreshStatus(); refreshQr(); }, 1200);
+  } catch (err) { toast('Restart pairing: ' + err.message, 'err'); }
+  e.target.disabled = false;
+};
+
+$('btn-code-get').onclick = async () => {
+  const phone = $('phone').value.trim();
+  if (!phone) { toast('Enter your phone number first.', 'warn'); return; }
+  try {
+    const d = await api('/api/v1/pair/code', { method: 'POST', body: JSON.stringify({ phone }) });
+    if (!d.ok) throw new Error(d.error || 'failed');
+    codeExpiresAt = now() + (d.expires_secs || 180) * 1000;
+    $('code').textContent = formatCode(d.code || '');
+    toast('Enter the code on your phone.', 'ok');
+    refreshStatus();
+  } catch (err) { toast('Pairing code: ' + err.message, 'err'); }
+};
+
+$('btn-code-cancel').onclick = async () => {
+  await api('/api/v1/pair/cancel', { method: 'POST' });
+  toast('Pairing cancelled.', 'warn');
+  refreshStatus();
+};
+
+$('btn-logout').onclick = async () => {
+  if (!confirm('Unlink this device from WhatsApp? You will need to pair again.')) return;
+  try {
+    await api('/api/v1/logout', { method: 'POST' });
+    toast('Device unlinked.', 'warn');
+    refreshStatus();
+  } catch (err) { toast('Logout: ' + err.message, 'err'); }
+};
+
+$('btn-send').onclick = async () => {
+  const to = $('to').value.trim(), text = $('text').value;
+  if (!to || !text) { toast('Recipient and message required.', 'warn'); return; }
+  $('btn-send').disabled = true;
+  try {
+    const d = await api('/api/v1/send/text', { method: 'POST', body: JSON.stringify({ to, text }) });
+    if (!d.ok) throw new Error(d.error || 'failed');
+    toast('Sent (' + d.message_id + ').', 'ok');
+    $('text').value = '';
+  } catch (err) { toast('Send: ' + err.message, 'err'); }
+  $('btn-send').disabled = false;
+};
+
+$('code').onclick = () => {
+  const code = lastStatus && lastStatus.pairing ? lastStatus.pairing.pair_code : '';
+  if (code && navigator.clipboard) { navigator.clipboard.writeText(code); toast('Code copied.', 'ok'); }
+};
+
+if (!token) showTokenGate();
+else { refreshAll(); connectSse(); }
+
+async function refreshAll() {
+  try { await refreshStatus(); } catch (e) { return; }
+  connectSse();
 }
-
-$('btn-qr').onclick = async () => { try { await api('/api/v1/pair/restart', { method: 'POST', body: '{}' }); note('pairing restarted; scan the qr with your phone'); refresh(); } catch (e) { note(e.message); } };
-$('btn-code').onclick = async () => { try { const d = await api('/api/v1/pair/code', { method: 'POST', body: JSON.stringify({ phone: $('phone').value }) }); note('enter the code on the phone within 3 minutes'); refresh(); } catch (e) { note('pair code: ' + e.message); } };
-$('btn-cancel').onclick = async () => { try { await api('/api/v1/pair/cancel', { method: 'POST', body: '{}' }); note('pairing cancelled'); refresh(); } catch (e) { note(e.message); } };
-$('btn-logout').onclick = async () => { if (!confirm('Unlink this device from WhatsApp?')) return; try { await api('/api/v1/logout', { method: 'POST', body: '{}' }); note('device unlinked'); refresh(); } catch (e) { note('logout: ' + e.message); } };
-$('btn-send').onclick = async () => { try { const d = await api('/api/v1/send/text', { method: 'POST', body: JSON.stringify({ to: $('to').value, text: $('text').value }) }); note('sent ' + d.message_id); } catch (e) { note('send: ' + e.message); } };
-
-setInterval(refresh, 3000);
-setInterval(loadMsgs, 8000);
-refresh(); loadMsgs();
 </script>
 </body>
-</html>
-"#;
+</html>"#;
