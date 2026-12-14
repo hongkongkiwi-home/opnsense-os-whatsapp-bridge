@@ -3,6 +3,7 @@
 mod api;
 mod config;
 mod events;
+mod httpclient;
 mod state;
 mod webhook;
 mod webui;
@@ -25,6 +26,9 @@ fn main() {
         .filter_module("reqwest", log::LevelFilter::Warn)
         .format_timestamp_secs()
         .init();
+    // ring TLS provider for both the transport and our reqwest-based HttpClient.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     log::info!("whatsappbridge-daemon {} starting", state::DAEMON_VERSION);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -88,7 +92,7 @@ async fn start_bot(state: Arc<AppState>, wipe_session: bool) -> Result<(), Strin
     let mut builder = whatsapp_rust::bot::Bot::builder()
         .with_backend(backend)
         .with_transport_factory(whatsapp_rust::transport::TokioWebSocketTransportFactory::new())
-        .with_http_client(whatsapp_rust::http::UreqHttpClient::new())
+        .with_http_client(httpclient::ReqwestHttpClient::new().map_err(|e| format!("http client: {e}"))?)
         .with_runtime(whatsapp_rust::TokioRuntime)
         .with_push_name(state.cfg.device_name.clone())
         .on_event(move |event, _client| {

@@ -16,7 +16,7 @@ TARGET="${WAB_TARGET:-x86_64-unknown-freebsd}"
 OUT_DIR="$REPO_ROOT/dist"
 OUT_BIN="$OUT_DIR/whatsappbridge-daemon-freebsd-amd64"
 SYSROOT_DIR="${FREEBSD_SYSROOT:-$REPO_ROOT/.freebsd-sysroot}"
-FREEBSD_REL="${FREEBSD_REL:-14.3-RELEASE}"
+FREEBSD_REL="${FREEBSD_REL:-14.4-RELEASE}"
 BASE_TXZ_URL="https://download.freebsd.org/releases/amd64/${FREEBSD_REL}/base.txz"
 
 mkdir -p "$OUT_DIR"
@@ -31,7 +31,8 @@ if [ "$(uname -s)" = "FreeBSD" ]; then
     exit 0
 fi
 
-SHORT_TARGET="${TARGET%%-*}"   # x86_64 / aarch64
+# lock_api 0.5 needs a recent nightly; stable always builds clean.
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 
 # Ensure the Rust target is installed
 if ! rustup target list --installed | grep -q "^${TARGET}$"; then
@@ -52,7 +53,7 @@ if [ ! -f "$SYSROOT_DIR/usr/lib/crt1.o" ] || [ ! -d "$SYSROOT_DIR/usr/include" ]
     echo "==> Downloading minimal FreeBSD ${FREEBSD_REL} sysroot into ${SYSROOT_DIR}..."
     rm -rf "$SYSROOT_DIR"
     mkdir -p "$SYSROOT_DIR"
-    curl -fL "$BASE_TXZ_URL" | tar -xJf - -C "$SYSROOT_DIR" \
+    curl -sfL "$BASE_TXZ_URL" | tar -xJf - -C "$SYSROOT_DIR" \
         './usr/lib/crt*.o' \
         './usr/lib/Scrt*.o' \
         './usr/lib/libc.so*' \
@@ -67,6 +68,11 @@ if [ ! -f "$SYSROOT_DIR/usr/lib/crt1.o" ] || [ ! -d "$SYSROOT_DIR/usr/include" ]
         './usr/lib/libcompiler_rt.a' \
         './usr/lib/libgcc.a' \
         './usr/lib/libexecinfo.so*' \
+        './usr/lib/libkvm.so*' \
+        './usr/lib/libprocstat.so*' \
+        './usr/lib/libmemstat.so*' \
+        './usr/lib/libdevstat.so*' \
+        './usr/lib/libelf.so*' \
         './usr/include' \
         './lib/libc.so*' \
         './lib/libm.so*' \
@@ -108,31 +114,62 @@ fi
 EOF
 chmod +x "$LINKER_WRAPPER"
 
-# C cross compiler for bundled SQLite / ring: prefer a full LLVM clang.
-CC_CANDIDATES="${WAB_CROSS_CC:-} clang /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/llvm-clang"
-CROSS_CC=""
-for c in $CC_CANDIDATES; do
-    if command -v "$c" >/dev/null 2>&1; then
-        CROSS_CC="$(command -v "$c")"
-        break
-    fi
-done
+# C cross compiler for the bundled SQLite / ring crates: Apple clang works
+# with an explicit --target; full LLVM (brew install llvm) also fine.
+CROSS_CC="${WAB_CROSS_CC:-}"
+if [ -z "$CROSS_CC" ]; then
+    for c in clang /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang; do
+        if command -v "$c" >/dev/null 2>&1; then
+            CROSS_CC="$(command -v "$c")"
+            break
+        fi
+    done
+fi
 if [ -z "$CROSS_CC" ]; then
     echo "ERROR: no C compiler found for the cross build (bundled SQLite/ring need one)." >&2
     echo "       Install LLVM (brew install llvm) or build on FreeBSD instead." >&2
     exit 1
 fi
 
+# Archive tool must support ELF members: Apple's ar silently skips them.
+# Prefer the rustup-provided llvm-ar, then homebrew LLVM/binutils, then ar.
+CROSS_AR="${WAB_CROSS_AR:-}"
+if [ -z "$CROSS_AR" ]; then
+    for c in "$SYSROOT_HOST/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
+             "$SYSROOT_HOST/lib/rustlib/x86_64-apple-darwin/bin/llvm-ar" \
+             llvm-ar /opt/homebrew/opt/llvm/bin/llvm-ar \
+             /opt/homebrew/opt/binutils/bin/ar; do
+        if [ -x "$c" ] || command -v "$c" >/dev/null 2>&1; then
+            CROSS_AR="$(command -v "$c" 2>/dev/null || echo "$c")"
+            break
+        fi
+    done
+fi
+[ -n "$CROSS_AR" ] || CROSS_AR="ar"
+
 echo "==> Cross-compiling whatsappbridge-daemon for ${TARGET} (FreeBSD ${FREEBSD_REL}, CC=${CROSS_CC})..."
 cd "$REPO_ROOT/daemon"
 
 FREEBSD_VER="14.0"
-CARGO_TARGET_"$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"_LINKER="$LINKER_WRAPPER" \
-CC_"$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"="$CROSS_CC" \
-AR_"$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"="ar" \
-CFLAGS_"$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"="--target=${TARGET}${FREEBSD_VER} --sysroot=${SYSROOT_DIR} -I${SYSROOT_DIR}/usr/include" \
-RUSTFLAGS="-C linker-flavor=ld.lld -C link-arg=--sysroot=${SYSROOT_DIR} -C link-arg=-L${SYSROOT_DIR}/usr/lib -C link-arg=-L${SYSROOT_DIR}/lib -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1" \
-  cargo build --release --target "$TARGET"
+TARGET_UPPER="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
+TARGET_LOWER="$(echo "$TARGET" | tr '-' '_')"
+export CARGO_TARGET_${TARGET_UPPER}_LINKER="$LINKER_WRAPPER"
+
+# cc crate checks env in both camel-target and upper-target spellings.
+CC_VALUE="$CROSS_CC"
+AR_VALUE="$CROSS_AR"
+CFLAGS_VALUE="--target=${TARGET}${FREEBSD_VER} --sysroot=${SYSROOT_DIR} -I${SYSROOT_DIR}/usr/include"
+while read -r VAR VAL; do
+    export "${VAR}_${TARGET_UPPER}=$VAL"
+    export "${VAR}_${TARGET_LOWER}=$VAL"
+done <<ENVLIST
+CC ${CC_VALUE}
+AR ${AR_VALUE}
+CFLAGS ${CFLAGS_VALUE}
+ENVLIST
+
+export RUSTFLAGS="-C linker-flavor=ld.lld -C link-arg=--sysroot=${SYSROOT_DIR} -C link-arg=-L${SYSROOT_DIR}/usr/lib -C link-arg=-L${SYSROOT_DIR}/lib -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1"
+cargo build --release --target "$TARGET"
 
 cp "target/${TARGET}/release/whatsappbridge-daemon" "$OUT_BIN"
 chmod +x "$OUT_BIN"
