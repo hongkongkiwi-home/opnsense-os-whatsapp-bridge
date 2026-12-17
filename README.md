@@ -1,8 +1,20 @@
+<div align="center">
+
 # os-whatsapp-bridge
 
-[![CI](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml)
-[![Release](https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge)](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest)
-[![License: BSD-2-Clause](https://img.shields.io/badge/License-BSD--2--Clause-blue.svg)](LICENSE)
+**Always-on WhatsApp bridge for OPNsense — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents).**
+
+<p>
+  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge?label=release" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause" /></a>
+  <img src="https://img.shields.io/badge/OPNsense-24%20%2F%2025%20%2F%2026-D94F00.svg" alt="OPNsense 24 / 25 / 26" />
+  <img src="https://img.shields.io/badge/FreeBSD-14%20amd64-AB2B28.svg" alt="FreeBSD 14 amd64" />
+</p>
+
+</div>
+
+---
 
 Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents). Part of the [hongkongkiwi-opnsense](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection ([opnsense-packages](https://github.com/hongkongkiwi-opnsense/opnsense-packages)).
 
@@ -23,11 +35,13 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 - **Message, group & contact actions** — reactions, read receipts (chat-wide app-state sync), typing indicators, edit, forward, revoke-for-everyone, group/contact queries & management, and downloads of received media via `/api/v1/media?id=…`
 - **UI** — Overview, Settings, API & webhooks, Logs, and a dashboard widget that shows status without message content
 
-## Install
+## Installation
 
 ### Via the `opnsense-packages` repository (recommended)
 
 `os-whatsapp-bridge` is published in the unified [hongkongkiwi-opnsense/opnsense-packages](https://github.com/hongkongkiwi-opnsense/opnsense-packages) package repository so installs and upgrades work directly through OPNsense's plugin manager (`pkg`).
+
+The latest catalog release is `v1.2.1`; `main` currently tracks `1.3.1` (see [CHANGELOG.md](CHANGELOG.md)).
 
 1. Register the package repository once on the OPNsense firewall (as `root`):
 
@@ -257,6 +271,14 @@ src/opnsense/     MVC UI (models/controllers/views), configd actions, templates,
 scripts/          build-freebsd.sh, build-pkg.sh, deploy.sh, install.sh, uninstall.sh
 .github/          CI: PHP/XML/shell tests + cargo test + native FreeBSD pkg build & release
 ```
+
+## Related OPNsense Plugins
+
+Part of the [`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection:
+
+- **[`opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
+- **[`os-wechat-bridge`](https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge)** — Always-on pure-Rust WeChat (iLink) bridge with REST + SSE API.
+- **[`os-rustdesk-server`](https://github.com/hongkongkiwi-opnsense/opnsense-os-rustdesk-server)** — Self-hosted RustDesk ID/rendezvous (`hbbs`) and relay (`hbbr`) server.
 
 ## License
 
