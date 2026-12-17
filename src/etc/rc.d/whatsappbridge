@@ -71,7 +71,9 @@ whatsappbridge_start()
     # Explicit fd redirection: daemon(8) keeps inherited stdout/stderr open,
     # which would hold interactive ssh sessions (rc.d restart over ssh) open
     # after the command returns. Logging goes to syslog via -S either way.
-    /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname} </dev/null >/dev/null 2>&1
+    # -R 10 bounds respawn churn: without a delay a bind failure (port taken,
+    # bad WHATSAPP_LISTEN) loops the binary as fast as the kernel can fork.
+    /usr/sbin/daemon -r -R 10 -S -T ${name} -p ${pidfile} ${procname} </dev/null >/dev/null 2>&1
 }
 
 # daemon(8) -r respawns the child whenever it exits, so the supervisor must be

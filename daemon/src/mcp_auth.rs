@@ -10,8 +10,8 @@
 //! changes, so adding or revoking an agent takes effect immediately without a
 //! daemon restart. All writes are atomic (tmp file + rename) with 0600 perms.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Scopes in least-to-most privilege order. `admin` covers pairing, logout
 /// and message revocation and is never granted by default.
 pub const SCOPES: [&str; 3] = ["read", "send", "admin"];
+
+/// Hard ceiling on registered OAuth clients. Dynamic client registration is
+/// unauthenticated by design (RFC 7591 + the human approval step), so without
+/// a cap any host on the network could grow `mcp-oauth.json` without bound.
+const MAX_OAUTH_CLIENTS: usize = 64;
 
 pub const ACCESS_TOKEN_TTL_SECS: u64 = 3600;
 pub const REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
@@ -180,7 +185,7 @@ pub struct OAuthFile {
 /// disk in the common case while still picking up edits immediately.
 struct CachedFile<T> {
     path: PathBuf,
-    cache: Mutex<Option<(SystemTime, Arc<T>)>>,
+    cache: Mutex<Option<(SystemTime, u64, Arc<T>)>>,
 }
 
 impl<T: for<'de> Deserialize<'de> + Default + Serialize> CachedFile<T> {
@@ -192,24 +197,27 @@ impl<T: for<'de> Deserialize<'de> + Default + Serialize> CachedFile<T> {
     }
 
     fn load(&self) -> Arc<T> {
-        let mtime = std::fs::metadata(&self.path).ok().map(|m| m.modified().ok());
-        let mut cache = self.cache.lock().unwrap();
-        if let (Some(Some(mt)), Some((cached_mt, cached))) = (mtime, cache.as_ref())
-            && mt == *cached_mt {
-                return cached.clone();
-            }
+        let meta = std::fs::metadata(&self.path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // mtime alone can miss an external rewrite inside the same timestamp
+        // tick; the length disambiguates the common case.
+        if let (Some(mt), Some((cached_mt, cached_len, cached))) = (mtime, cache.as_ref())
+            && mt == *cached_mt
+            && len == *cached_len
+        {
+            return cached.clone();
+        }
         let parsed: T = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         let arc = Arc::new(parsed);
-        if let Some(Some(mt)) = mtime {
-            *cache = Some((mt, arc.clone()));
-        } else {
-            // File missing: remember an empty default so we do not re-read
-            // until something writes it (writes update the cache directly).
-            *cache = None;
-        }
+        *cache = mtime.map(|mt| (mt, len, arc.clone()));
         arc
     }
 
@@ -219,19 +227,23 @@ impl<T: for<'de> Deserialize<'de> + Default + Serialize> CachedFile<T> {
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         let raw = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &raw).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("rename {}: {e}", self.path.display()))?;
-        let mt = std::fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        *self.cache.lock().unwrap() = mt.map(|mt| (mt, Arc::new(serde_json::from_str::<T>(&raw).unwrap_or_default())));
+        // Created 0600 from the first byte: the file holds agent tokens and
+        // OAuth credentials.
+        crate::fsutil::write_private_atomic(&self.path, raw.as_bytes())
+            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        let meta = std::fs::metadata(&self.path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        *self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mtime.map(|mt| {
+            (
+                mt,
+                len,
+                Arc::new(serde_json::from_str::<T>(&raw).unwrap_or_default()),
+            )
+        });
         Ok(())
     }
 }
@@ -296,6 +308,16 @@ impl McpStore {
             }
         }
         None
+    }
+
+    /// Stable, non-reversible label for an agent token, safe to show in the
+    /// admin UI (the token itself is returned exactly once at creation).
+    pub fn token_hint(token: &str) -> String {
+        Sha256::digest(token.as_bytes())
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     pub fn create_agent(&self, name: &str, scopes: &[String]) -> Result<Agent, String> {
@@ -399,6 +421,35 @@ impl McpStore {
             created_unix: now_unix(),
         };
         let mut file = (*self.oauth.load()).clone();
+        if file.clients.len() >= MAX_OAUTH_CLIENTS {
+            // Evict the oldest registration that never got as far as a pending
+            // request or a token, so registration spam cannot lock out a real
+            // client.
+            let live: std::collections::HashSet<String> = file
+                .tokens
+                .iter()
+                .map(|t| t.client_id.clone())
+                .chain(file.pending.iter().map(|p| p.client_id.clone()))
+                .chain(file.codes.iter().map(|c| c.client_id.clone()))
+                .collect();
+            let idle = file
+                .clients
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !live.contains(&c.client_id))
+                .min_by_key(|(_, c)| c.created_unix)
+                .map(|(idx, _)| idx);
+            match idle {
+                Some(idx) => {
+                    file.clients.remove(idx);
+                }
+                None => {
+                    return Err(format!(
+                        "too many registered clients (max {MAX_OAUTH_CLIENTS}); revoke unused clients first"
+                    ));
+                }
+            }
+        }
         file.clients.push(client.clone());
         self.oauth.save(&file)?;
         Ok(client)
@@ -557,24 +608,31 @@ impl McpStore {
             .codes
             .iter()
             .position(|c| {
-                constant_time_eq(code.as_bytes(), c.code.as_bytes())
-                    && c.client_id == client_id
+                constant_time_eq(code.as_bytes(), c.code.as_bytes()) && c.client_id == client_id
             })
             .ok_or_else(|| "invalid_grant: unknown authorization code".to_string())?;
+        // A presented code is burned before the remaining checks: a failed
+        // PKCE/redirect attempt must not leave the code replayable (RFC 6749
+        // treats the code as single-use).
         let issued = file.codes.remove(idx);
+        let burn = |file: &OAuthFile, error: &str| -> Result<OAuthToken, String> {
+            self.oauth.save(file)?;
+            Err(error.to_string())
+        };
         if issued.expires_unix <= now {
-            return Err("invalid_grant: authorization code expired".into());
+            return burn(&file, "invalid_grant: authorization code expired");
         }
         if redirect_uri != issued.redirect_uri {
-            return Err("invalid_grant: redirect_uri mismatch".into());
+            return burn(&file, "invalid_grant: redirect_uri mismatch");
         }
         if !pkce_s256_verify(code_verifier, &issued.code_challenge) {
-            return Err("invalid_grant: PKCE verification failed".into());
+            return burn(&file, "invalid_grant: PKCE verification failed");
         }
         if let Some(res) = resource
-            && res != issued.resource {
-                return Err("invalid_grant: resource mismatch".into());
-            }
+            && res != issued.resource
+        {
+            return burn(&file, "invalid_grant: resource mismatch");
+        }
         let token = Self::mint(&mut file, client_id, &issued.scope, &issued.resource);
         self.oauth.save(&file)?;
         Ok(token)
@@ -605,9 +663,10 @@ impl McpStore {
             return Err("invalid_grant: refresh token expired".into());
         }
         if let Some(res) = resource
-            && res != old.resource {
-                return Err("invalid_grant: resource mismatch".into());
-            }
+            && res != old.resource
+        {
+            return Err("invalid_grant: resource mismatch".into());
+        }
         let token = Self::mint(&mut file, client_id, &old.scope, &old.resource);
         self.oauth.save(&file)?;
         Ok(token)
@@ -618,6 +677,9 @@ impl McpStore {
         // One live token set per client: issuing replaces the previous set,
         // which doubles as revocation of stale refresh tokens.
         file.tokens.retain(|t| t.client_id != client_id);
+        // Housekeeping: drop tokens whose refresh window closed so the file
+        // cannot grow with dead entries.
+        file.tokens.retain(|t| t.refresh_expires_unix > now);
         file.codes.retain(|c| c.expires_unix > now);
         let token = OAuthToken {
             access_token: new_id("wabat_"),
@@ -676,21 +738,71 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Redirect URIs must be absolute URIs (http/https or a private-use scheme
-/// like the loopback or app-scheme redirects MCP clients use).
+/// Redirect URIs must be absolute ASCII URIs. `https` and private-use app
+/// schemes are allowed; plain `http` only for loopback (RFC 8252 §7.3), and
+/// script/file-capable schemes are refused outright.
 fn validate_redirect_uri(uri: &str) -> Result<(), String> {
-    if uri.is_empty() || uri.len() > 2048 || uri.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if uri.is_empty() || uri.len() > 2048 || !uri.is_ascii() {
+        return Err(format!(
+            "invalid redirect_uri '{uri}' (absolute ASCII URI required)"
+        ));
+    }
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!("invalid redirect_uri '{uri}'"));
+    }
+    if uri.contains('#') {
+        return Err(format!("redirect_uri '{uri}' must not contain a fragment"));
     }
     let (scheme, rest) = uri
         .split_once("://")
         .ok_or_else(|| format!("redirect_uri '{uri}' must be absolute (scheme://...)"))?;
-    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
         return Err(format!("invalid scheme in redirect_uri '{uri}'"));
+    }
+    if matches!(
+        scheme.as_str(),
+        "javascript"
+            | "data"
+            | "vbscript"
+            | "file"
+            | "blob"
+            | "about"
+            | "view-source"
+            | "chrome"
+            | "chrome-extension"
+            | "moz-extension"
+    ) {
+        return Err(format!("unsupported redirect scheme '{scheme}'"));
     }
     if rest.is_empty() {
         return Err(format!("redirect_uri '{uri}' has no host/path"));
+    }
+    if scheme == "http" {
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let host = if let Some(inner) = host.strip_prefix('[') {
+            inner.split_once(']').map(|(h, _)| h).unwrap_or(inner)
+        } else {
+            host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+        }
+        .to_ascii_lowercase();
+        let loopback = host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host.ends_with(".localhost");
+        if !loopback {
+            return Err(format!(
+                "http redirect_uri must target loopback ('{host}' needs https)"
+            ));
+        }
     }
     Ok(())
 }
@@ -727,7 +839,11 @@ mod tests {
     fn scopes_parse_and_gate() {
         assert_eq!(parse_scopes("read send").unwrap(), vec!["read", "send"]);
         assert_eq!(parse_scopes("").unwrap(), vec!["read"]);
-        assert!(parse_scopes("read,admin").unwrap().contains(&"admin".to_string()));
+        assert!(
+            parse_scopes("read,admin")
+                .unwrap()
+                .contains(&"admin".to_string())
+        );
         assert!(parse_scopes("root").is_err());
         assert!(has_scope(&["read".into(), "send".into()], "send"));
         assert!(!has_scope(&["read".into()], "admin"));
@@ -774,7 +890,11 @@ mod tests {
             )
             .unwrap();
         assert!(store.register_client("x", &[]).is_err());
-        assert!(store.register_client("x", &["not-absolute".into()]).is_err());
+        assert!(
+            store
+                .register_client("x", &["not-absolute".into()])
+                .is_err()
+        );
 
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"test-verifier-123"));
         let resource = canonical_resource(Some("http://fw.lan:9510"), None);
@@ -793,7 +913,7 @@ mod tests {
         store.add_pending(pending.clone()).unwrap();
         assert_eq!(store.list_pending().len(), 1);
 
-        let (code, redirect_uri, state) = store.approve_pending(&pending.request_id, None).unwrap();
+        let (_, redirect_uri, state) = store.approve_pending(&pending.request_id, None).unwrap();
         assert_eq!(redirect_uri, pending.redirect_uri);
         assert_eq!(state, "st4te");
         assert!(store.get_pending(&pending.request_id).is_none());
@@ -809,20 +929,64 @@ mod tests {
         assert!(store.get_pending(&pending2.request_id).is_none());
         assert!(store.is_denied(&pending2.request_id));
 
-        // Wrong verifier / redirect / resource must fail.
-        assert!(store
-            .redeem_code(&code.code, &client.client_id, &pending.redirect_uri, "wrong", None)
-            .is_err());
-        assert!(store
-            .redeem_code(&code.code, &client.client_id, "http://evil/cb", "test-verifier-123", None)
-            .is_err());
-        assert!(store
-            .redeem_code(&code.code, &client.client_id, &pending.redirect_uri, "test-verifier-123", Some("http://other/mcp"))
-            .is_err());
+        // Wrong verifier / redirect / resource must fail, and each presented
+        // code is burned (single use) — so every case gets a fresh code.
+        let fresh_code = |scope: &str| -> String {
+            let p = PendingAuth {
+                request_id: new_id("req_"),
+                scope: scope.to_string(),
+                ..pending.clone()
+            };
+            store.add_pending(p.clone()).unwrap();
+            store.approve_pending(&p.request_id, None).unwrap().0.code
+        };
+        let c1 = fresh_code("read send");
+        assert!(
+            store
+                .redeem_code(&c1, &client.client_id, &pending.redirect_uri, "wrong", None)
+                .is_err()
+        );
+        // ... and the burned code cannot be retried with the right verifier.
+        assert!(
+            store
+                .redeem_code(
+                    &c1,
+                    &client.client_id,
+                    &pending.redirect_uri,
+                    "test-verifier-123",
+                    None
+                )
+                .is_err()
+        );
+        let c2 = fresh_code("read send");
+        assert!(
+            store
+                .redeem_code(
+                    &c2,
+                    &client.client_id,
+                    "http://evil/cb",
+                    "test-verifier-123",
+                    None
+                )
+                .is_err()
+        );
+        let c3 = fresh_code("read send");
+        assert!(
+            store
+                .redeem_code(
+                    &c3,
+                    &client.client_id,
+                    &pending.redirect_uri,
+                    "test-verifier-123",
+                    Some("http://other/mcp")
+                )
+                .is_err()
+        );
 
+        let c4 = fresh_code("read send");
         let token = store
             .redeem_code(
-                &code.code,
+                &c4,
                 &client.client_id,
                 &pending.redirect_uri,
                 "test-verifier-123",
@@ -830,40 +994,64 @@ mod tests {
             )
             .unwrap();
         // Single use.
-        assert!(store
-            .redeem_code(&code.code, &client.client_id, &pending.redirect_uri, "test-verifier-123", None)
-            .is_err());
+        assert!(
+            store
+                .redeem_code(
+                    &c4,
+                    &client.client_id,
+                    &pending.redirect_uri,
+                    "test-verifier-123",
+                    None
+                )
+                .is_err()
+        );
 
-        let caller = store.oauth_token_for(&token.access_token, &resource).unwrap();
+        let caller = store
+            .oauth_token_for(&token.access_token, &resource)
+            .unwrap();
         assert_eq!(caller.name, "Claude Code");
         assert!(caller.is_oauth);
         assert!(has_scope(&caller.scopes, "send"));
         // Audience binding.
-        assert!(store.oauth_token_for(&token.access_token, "http://other/mcp").is_none());
+        assert!(
+            store
+                .oauth_token_for(&token.access_token, "http://other/mcp")
+                .is_none()
+        );
 
         // Rotation: refresh invalidates the old refresh token.
         let rotated = store
             .refresh(&token.refresh_token, &client.client_id, None)
             .unwrap();
         assert_ne!(rotated.refresh_token, token.refresh_token);
-        assert!(store
-            .refresh(&token.refresh_token, &client.client_id, None)
-            .is_err());
-        assert!(store.oauth_token_for(&token.access_token, &resource).is_none());
-        let caller2 = store.oauth_token_for(&rotated.access_token, &resource).unwrap();
+        assert!(
+            store
+                .refresh(&token.refresh_token, &client.client_id, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .oauth_token_for(&token.access_token, &resource)
+                .is_none()
+        );
+        let caller2 = store
+            .oauth_token_for(&rotated.access_token, &resource)
+            .unwrap();
         assert_eq!(caller2.scopes, caller.scopes);
 
         assert!(store.revoke_client(&client.client_id).unwrap());
-        assert!(store.oauth_token_for(&rotated.access_token, &resource).is_none());
+        assert!(
+            store
+                .oauth_token_for(&rotated.access_token, &resource)
+                .is_none()
+        );
     }
 
     #[test]
     fn approve_can_narrow_but_not_validate_widen() {
         let dir = tmpdir("narrow");
         let store = McpStore::new(&dir);
-        let client = store
-            .register_client("c", &["app://cb".into()])
-            .unwrap();
+        let client = store.register_client("c", &["app://cb".into()]).unwrap();
         let pending = PendingAuth {
             request_id: new_id("req_"),
             client_id: client.client_id.clone(),
@@ -877,7 +1065,11 @@ mod tests {
             expires_unix: now_unix() + PENDING_TTL_SECS,
         };
         store.add_pending(pending.clone()).unwrap();
-        assert!(store.approve_pending(&pending.request_id, Some(&["totally".into()])).is_err());
+        assert!(
+            store
+                .approve_pending(&pending.request_id, Some(&["totally".into()]))
+                .is_err()
+        );
         let (code, _, _) = store
             .approve_pending(&pending.request_id, Some(&["read".into()]))
             .unwrap();
@@ -892,5 +1084,100 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn redirect_uri_policy() {
+        for ok in [
+            "http://127.0.0.1:8080/cb",
+            "http://localhost:1234/callback",
+            "http://[::1]:9/cb",
+            "https://claude.ai/api/mcp/auth_callback",
+            "cursor://anysphere.cursor-deeplink/mcp/auth/callback",
+            "myapp://oauth",
+        ] {
+            assert!(validate_redirect_uri(ok).is_ok(), "{ok} should be accepted");
+        }
+        for bad in [
+            "not-absolute",
+            "javascript://alert(1)",
+            "data://text/html,hi",
+            "file:///etc/passwd",
+            "http://example.com/cb",
+            "http://192.168.1.5:8080/cb",
+            "https://example.com/cb#frag",
+            "https://exa mple.com/cb",
+            "https://exämple.com/cb",
+        ] {
+            assert!(
+                validate_redirect_uri(bad).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_redemption_burns_the_code() {
+        let dir = tmpdir("burn");
+        let store = McpStore::new(&dir);
+        let client = store.register_client("c", &["app://cb".into()]).unwrap();
+        let pending = PendingAuth {
+            request_id: new_id("req_"),
+            client_id: client.client_id.clone(),
+            client_name: "c".into(),
+            redirect_uri: "app://cb".into(),
+            scope: "read".into(),
+            resource: "http://x/mcp".into(),
+            code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(b"verifier-xyz")),
+            state: String::new(),
+            created_unix: now_unix(),
+            expires_unix: now_unix() + PENDING_TTL_SECS,
+        };
+        store.add_pending(pending.clone()).unwrap();
+        let (code, _, _) = store.approve_pending(&pending.request_id, None).unwrap();
+        // A failed PKCE attempt consumes the code, so it cannot be replayed.
+        assert!(
+            store
+                .redeem_code(&code.code, &client.client_id, "app://cb", "wrong", None)
+                .is_err()
+        );
+        assert!(
+            store
+                .redeem_code(
+                    &code.code,
+                    &client.client_id,
+                    "app://cb",
+                    "verifier-xyz",
+                    None
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn token_hint_is_stable_and_short() {
+        let hint = McpStore::token_hint("wabag_secret");
+        assert_eq!(hint.len(), 8);
+        assert_eq!(hint, McpStore::token_hint("wabag_secret"));
+        assert_ne!(hint, McpStore::token_hint("wabag_secret2"));
+        assert!(!hint.contains("wabag"));
+    }
+
+    #[test]
+    fn client_registration_is_capped_but_reclaims_idle_slots() {
+        let dir = tmpdir("cap");
+        let store = McpStore::new(&dir);
+        for i in 0..MAX_OAUTH_CLIENTS {
+            store
+                .register_client(&format!("c{i}"), &["app://cb".into()])
+                .unwrap();
+        }
+        // The table is full but every entry is idle, so an idle one is
+        // reclaimed rather than refusing the new client outright.
+        let fresh = store
+            .register_client("fresh", &["app://cb".into()])
+            .unwrap();
+        assert_eq!(store.list_clients().len(), MAX_OAUTH_CLIENTS);
+        assert!(store.client(&fresh.client_id).is_some());
     }
 }

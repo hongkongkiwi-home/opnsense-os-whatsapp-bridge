@@ -12,6 +12,8 @@ rm -f /usr/local/etc/rc.d/whatsappbridge
 rm -f /usr/local/etc/rc.syshook.d/start/91-whatsappbridge
 rm -f /usr/local/bin/whatsappbridge-daemon
 rm -f /var/run/whatsappbridge.pid
+# Rendered by the Volt template; a leftover copy keeps the daemon enabled.
+rm -f /usr/local/etc/rc.conf.d/whatsappbridge
 rm -rf /usr/local/etc/inc/plugins.inc.d/whatsappbridge.inc
 rm -rf /usr/local/opnsense/scripts/OPNsense/WhatsappBridge
 rm -rf /usr/local/opnsense/service/templates/OPNsense/WhatsappBridge
@@ -27,6 +29,10 @@ rm -f /usr/local/opnsense/version/whatsapp-bridge
 echo "==> Reloading OPNsense framework..."
 if [ -f /usr/local/etc/rc.d/configd ]; then
     /usr/local/etc/rc.d/configd restart
+fi
+if [ -x /usr/local/sbin/configctl ]; then
+    # Drop the removed syslog filter from the running syslog-ng.
+    /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true
 fi
 if [ -f /usr/local/etc/rc.configure_plugins ]; then
     /usr/local/etc/rc.configure_plugins POST_DEINSTALL

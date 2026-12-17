@@ -100,9 +100,9 @@ $(function () {
     const $token = $('#wab-token');
     let settings = null;
     let status = null;
-    let statusRequest = 0, checking = false;
+    let statusRequest = 0, checking = false, statusStartedAt = 0;
     let tokenRequest = 0;
-    let logRequest = 0, loadingLogs = false;
+    let logRequest = 0, loadingLogs = false, logsStartedAt = 0;
     let online = false;
 
     function decode(value) {
@@ -176,7 +176,10 @@ $(function () {
     $('#btn-wab-view-logs').click(() => showTab('logs'));
 
     function loadStatus() {
+        // Self-healing guard: a hung XHR must not stop polling forever.
+        if (checking && Date.now() - statusStartedAt < 10000) return;
         checking = true;
+        statusStartedAt = Date.now();
         const request = ++statusRequest;
         ajaxGet(api + 'status', {}, function (data, result) {
             if (request !== statusRequest) return;
@@ -209,7 +212,9 @@ $(function () {
         $('#wab-device').text(decode(data.device_name) || '—');
         $('#wab-pid').text(data.pid || '—');
         $('#wab-stored').text(data.stored_messages ?? '—');
-        $('#wab-webhook').text(data.webhook_enabled ? 'On' : 'Off');
+        $('#wab-webhook').text(data.webhook_enabled
+            ? 'On' + (Number(data.webhook_dropped) > 0 ? ' (' + data.webhook_dropped + ' dropped)' : '')
+            : 'Off');
         $('#wab-hook-error').text(decode(data.webhook_last_error)).toggle(!!data.webhook_last_error);
         $('#wab-compose').prop('disabled', !session.socket_connected);
         $('#wab-reconnecting').toggle(!session.socket_connected);
@@ -251,6 +256,7 @@ $(function () {
     $root.find('[data-service]').click(function () {
         const action = this.dataset.service;
         if (action === 'stop' && !confirm('Stop WhatsApp Bridge? Messaging and API access will pause until you start it again.')) return;
+        if (action === 'restart' && !confirm('Restart WhatsApp Bridge? The linked session reconnects, but messages sent meanwhile may be delayed.')) return;
         post(this, action, {}, function () {
             feedback('Service ' + action + ' requested. Checking status…');
             setTimeout(loadStatus, 850);
@@ -269,7 +275,7 @@ $(function () {
     });
 
     let qrDeadline = 0, codeDeadline = 0;
-    let qrRequest = 0, qrPending = false;
+    let qrRequest = 0, qrPending = false, qrStartedAt = 0;
     const $qr = $('#wab-qr-img');
     const $code = $('#wab-pair-code');
 
@@ -314,9 +320,10 @@ $(function () {
         if (!code) $('#wab-code-exp').empty();
         updateCountdown();
         if (!pairing.qr_active) return clearQr();
-        if (qrPending || !$('#wab-overview').hasClass('active')) return;
+        if ((qrPending && Date.now() - qrStartedAt < 10000) || !$('#wab-overview').hasClass('active')) return;
         const request = ++qrRequest;
         qrPending = true;
+        qrStartedAt = Date.now();
         ajaxGet(api + 'qr', {}, function (data, result) {
             if (request !== qrRequest) return;
             qrPending = false;
@@ -448,7 +455,8 @@ $(function () {
         const reveal = this.id === 'btn-wab-token';
         if ($token.val()) return reveal ? hideToken() : copyText($token.val(), 'API token');
         const request = ++tokenRequest;
-        ajaxGet(api + 'token', {}, function (data, result) {
+        // POST: the token is a bearer credential, never served on a GET.
+        ajaxCall(api + 'token', {}, function (data, result) {
             if (request !== tokenRequest) return;
             if (result !== 'success' || !data?.ok || !data.token) {
                 feedback('Token unavailable. Start the bridge once, then try again.', 'warning');
@@ -466,8 +474,7 @@ $(function () {
     });
     $('#btn-wab-webhook-test').click(function () {
         post(this, 'webhookTest', {}, function (data) {
-            if (data.webhook_configured === false) feedback('No webhook configured. Check Settings.', 'warning');
-            else feedback('Test event queued. Check your webhook receiver for delivery.', 'success');
+            feedback('Test event delivered (HTTP ' + (data.status || 200) + ').', 'success');
         });
     });
 
@@ -496,7 +503,8 @@ $(function () {
             return;
         }
         const caption = $('#wab-media-cap').is(':visible') ? $('#wab-media-cap').val() : '';
-        const payload = media ? {to, type: $('#wab-media-type').val(), url: value.trim(), caption} : {to, text: value};
+        const payload = media ? {to, type: $('#wab-media-type').val(), url: value.trim()} : {to, text: value};
+        if (media && caption) payload.caption = caption;
         function sent() {
             if ($body.val() === value) $body.val('');
             if (media && $('#wab-media-cap').val() === caption) $('#wab-media-cap').val('');
@@ -727,7 +735,9 @@ $(function () {
                 });
             }
             if (type === 'approvals') {
-                modify('Approve requested permissions', 'approval', {request_id: item.request_id, decision: 'approve'});
+                const grantsAdmin = String(item.scope || '').split(/\s+/).includes('admin');
+                modify(grantsAdmin ? 'Approve with ADMIN access' : 'Approve requested permissions',
+                    'approval', {request_id: item.request_id, decision: 'approve'});
                 modify('Deny', 'approval', {request_id: item.request_id, decision: 'deny'});
             } else if (type === 'clients') modify('Revoke client', 'client-revoke', {client_id: item.client_id});
             else if (item.enabled) modify('Revoke token', 'agent-revoke', {name: item.name});
@@ -735,7 +745,9 @@ $(function () {
     });
 
     function loadLogs() {
+        if (loadingLogs && Date.now() - logsStartedAt < 15000) return;
         loadingLogs = true;
+        logsStartedAt = Date.now();
         const request = ++logRequest;
         const $output = $('#wab-log-output');
         const lines = $('#wab-log-lines').val();
@@ -755,7 +767,7 @@ $(function () {
         if (!document.hidden && !loadingLogs && $('#wab-logs').hasClass('active') && $('#wab-logs-auto').is(':checked')) loadLogs();
     }, 5000);
     loadStatus();
-    setInterval(function () { if (!document.hidden && !checking) loadStatus(); }, 3000);
+    setInterval(function () { if (!document.hidden && !checking) loadStatus(); }, 5000);
 });
 </script>
 
@@ -859,11 +871,11 @@ $(function () {
                                     </div>
                                     <div>
                                         <label for="wab-media-url">{{ lang._('Media URL') }}</label>
-                                        <input id="wab-media-url" class="form-control" type="url" placeholder="https://example.com/photo.jpg">
+                                        <input id="wab-media-url" class="form-control" type="url" maxlength="2048" placeholder="https://example.com/photo.jpg">
                                     </div>
                                     <div>
                                         <label for="wab-media-cap">{{ lang._('Caption (optional)') }}</label>
-                                        <input id="wab-media-cap" type="text" class="form-control">
+                                        <input id="wab-media-cap" type="text" class="form-control" maxlength="1024">
                                     </div>
                                     <div style="display:none">
                                         <label for="wab-media-filename">{{ lang._('File name (optional)') }}</label>
@@ -880,7 +892,7 @@ $(function () {
                                 </div>
                                 <div id="wab-text-fields">
                                     <label for="wab-send-text">{{ lang._('Message') }}</label>
-                                    <textarea id="wab-send-text" rows="3" class="form-control" required></textarea>
+                                    <textarea id="wab-send-text" rows="3" class="form-control" maxlength="60000" required></textarea>
                                 </div>
                                 <div><button id="btn-wab-send" class="btn btn-primary" type="submit">{{ lang._('Send message') }}</button></div>
                             </fieldset>
@@ -1021,7 +1033,7 @@ $(function () {
                     <summary>{{ lang._('Recent messages') }}</summary>
                     <p>{{ lang._('Browse up to 50 messages retained by the bridge. Enter a chat ID to narrow the list.') }}</p>
                     <form id="wab-history-form" class="bridge-fields bridge-rule">
-                        <div><label for="wab-history-chat">{{ lang._('Chat ID (optional)') }}</label><input class="form-control" id="wab-history-chat" maxlength="128"></div>
+                        <div><label for="wab-history-chat">{{ lang._('Chat ID or phone number (optional)') }}</label><input class="form-control" id="wab-history-chat" maxlength="128" placeholder="64211234567 or 123456789@g.us"></div>
                         <div><button id="wab-history-load" class="btn btn-default" type="submit">{{ lang._('Load messages') }}</button></div>
                     </form>
                     <div id="wab-history-list" class="bridge-results" aria-live="polite"></div>

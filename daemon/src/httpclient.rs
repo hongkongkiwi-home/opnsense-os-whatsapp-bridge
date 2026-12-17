@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 
 use whatsapp_rust::futures;
 use whatsapp_rust::wacore::net::{
-    AsyncStreamingHttpResponse, HttpRequest, HttpResponse, HttpError, HttpClient,
+    AsyncStreamingHttpResponse, HttpClient, HttpError, HttpRequest, HttpResponse,
 };
 
 pub struct ReqwestHttpClient {
@@ -25,6 +25,10 @@ impl ReqwestHttpClient {
             client: reqwest::Client::builder()
                 .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
                 .redirect(reqwest::redirect::Policy::none())
+                // A wedged upload/download socket must fail instead of
+                // holding the daemon (and its bounded media buffers) forever.
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
                 .build()
                 .map_err(|e| e.to_string())?,
         })
@@ -34,8 +38,9 @@ impl ReqwestHttpClient {
 /// Bridges a reqwest chunked body (tokio `Stream<Item = Result<Bytes>>`) into
 /// the `futures::io::AsyncRead` the core's media layer consumes.
 struct BytesStreamReader {
-    inner:
-        Pin<Box<dyn tokio_stream::Stream<Item = reqwest::Result<whatsapp_rust::bytes::Bytes>> + Send>>,
+    inner: Pin<
+        Box<dyn tokio_stream::Stream<Item = reqwest::Result<whatsapp_rust::bytes::Bytes>> + Send>,
+    >,
     chunk: whatsapp_rust::bytes::Bytes,
     pos: usize,
 }
@@ -60,7 +65,7 @@ impl futures::io::AsyncRead for BytesStreamReader {
                     this.pos = 0;
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                    return Poll::Ready(Err(io::Error::other(e)));
                 }
                 Poll::Ready(None) => return Poll::Ready(Ok(0)),
                 Poll::Pending => return Poll::Pending,
@@ -103,8 +108,12 @@ impl HttpClient for ReqwestHttpClient {
     fn execute_async_streaming(
         &self,
         request: HttpRequest,
-    ) -> Option<whatsapp_rust::wacore::runtime::BoxFuture<'_, Result<AsyncStreamingHttpResponse, HttpError>>>
-    {
+    ) -> Option<
+        whatsapp_rust::wacore::runtime::BoxFuture<
+            '_,
+            Result<AsyncStreamingHttpResponse, HttpError>,
+        >,
+    > {
         Some(Box::pin(async move {
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|e| HttpError::Adapter(Box::new(e)))?;

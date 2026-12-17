@@ -15,83 +15,188 @@
 use crate::state::AppState;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
 
-pub fn init(state: Arc<AppState>) {
-    if let Some(url) = state.cfg.webhook_url.clone() {
-        log::info!("webhook events will be posted to {url}");
-        if state.cfg.webhook_secret.is_none() {
-            log::warn!(
-                "webhook_secret is unset: signatures default to the API token. \
-                 Set a dedicated secret so webhook receivers do not hold full API credentials."
-            );
-        }
-    }
+/// Bounded queue + worker pool: a burst of events cannot spawn unbounded
+/// tasks, and a slow/unreachable receiver cannot grow daemon memory without
+/// limit. Events past the capacity are dropped and counted.
+const QUEUE_CAPACITY: usize = 512;
+const WORKERS: usize = 4;
+const MAX_ATTEMPTS: u32 = 3;
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Job {
+    seq: u64,
+    body: String,
 }
 
-pub fn dispatch(state: &std::sync::Arc<AppState>, payload: &serde_json::Value) {
+static QUEUE: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+
+pub fn init(state: Arc<AppState>) {
     let Some(url) = state.cfg.webhook_url.clone() else {
         return;
     };
-    let client = state.http.clone();
-    let secret = state
-        .cfg
-        .webhook_secret
-        .clone()
-        .unwrap_or_else(|| state.token.clone());
-    let state = state.clone();
-    let body = payload.to_string();
+    log::info!("webhook events will be posted to {}", redact_url(&url));
+    if state.cfg.webhook_secret.is_none() {
+        log::warn!(
+            "webhook_secret is unset: signatures default to the API token. \
+             Set a dedicated secret so webhook receivers do not hold full API credentials."
+        );
+    }
+    let (tx, rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    for _ in 0..WORKERS {
+        let st = state.clone();
+        let rx = rx.clone();
+        tokio::spawn(async move {
+            loop {
+                // Hold the receiver lock only for the receive itself.
+                let job = { rx.lock().await.recv().await };
+                let Some(job) = job else { break };
+                deliver_with_retry(&st, job).await;
+            }
+        });
+    }
+    let _ = QUEUE.set(tx);
+}
+
+/// Queues one event for delivery. Non-blocking: when the queue is full the
+/// event is dropped (and counted in `/api/v1/status`) instead of stalling the
+/// caller or growing memory.
+pub fn dispatch(state: &Arc<AppState>, payload: &serde_json::Value) {
+    if state.cfg.webhook_url.is_none() {
+        return;
+    }
+    let Some(tx) = QUEUE.get() else {
+        // init() was never called (unit tests construct AppState directly).
+        return;
+    };
+    let seq = state.next_webhook_seq();
+    let job = Job {
+        seq,
+        body: payload.to_string(),
+    };
+    if let Err(e) = tx.try_send(job) {
+        state.note_webhook_dropped();
+        log::warn!("webhook queue full; event dropped: {e}");
+    }
+}
+
+/// One synchronous delivery attempt, used by `POST /api/v1/webhook/test` so
+/// the UI can report the receiver's actual response instead of "queued".
+pub async fn deliver_now(state: &AppState, payload: &serde_json::Value) -> Result<u16, String> {
+    deliver(state, &payload.to_string()).await
+}
+
+async fn deliver_with_retry(state: &Arc<AppState>, job: Job) {
+    let mut last_error: Option<String> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+        }
+        match deliver(state, &job.body).await {
+            Ok(_) => {
+                state.set_webhook_result(job.seq, None);
+                return;
+            }
+            Err(e) => {
+                log::warn!("webhook delivery failed (attempt {attempt}): {e}");
+                let permanent = permanent_failure(&e);
+                last_error = Some(e);
+                if permanent {
+                    break;
+                }
+            }
+        }
+    }
+    state.set_webhook_result(job.seq, last_error);
+}
+
+/// One HTTP attempt with a fresh timestamp so receivers never reject a retry
+/// for being outside their replay window.
+async fn deliver(state: &AppState, body: &str) -> Result<u16, String> {
+    let Some(url) = state.cfg.webhook_url.as_deref() else {
+        return Err("no webhook url configured".into());
+    };
+    let secret = state.cfg.webhook_secret.as_deref().unwrap_or(&state.token);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
         .to_string();
-    let signature = sign(&secret, body.as_bytes());
+    let signature = sign(secret, body.as_bytes());
     // v2 MAC covers "timestamp.body" so receivers can reject replays.
     let mut signed_v2 = Vec::with_capacity(ts.len() + 1 + body.len());
     signed_v2.extend_from_slice(ts.as_bytes());
     signed_v2.push(b'.');
     signed_v2.extend_from_slice(body.as_bytes());
-    let signature_v2 = sign(&secret, &signed_v2);
-    tokio::spawn(async move {
-        // Bounded retry: three attempts with backoff, then give up (the event
-        // is logged; receivers should treat the webhook as at-least-once per
-        // delivery attempt, but this is not a durable queue).
-        const ATTEMPTS: u32 = 3;
-        let mut last_error: Option<String> = None;
-        for attempt in 0..ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
-            }
-            let result = client
-                .post(&url)
-                .timeout(Duration::from_secs(10))
-                .header("Content-Type", "application/json")
-                .header("User-Agent", "whatsappbridge-daemon")
-                .header("X-WAB-Signature", format!("sha256={signature}"))
-                .header("X-WAB-Timestamp", &ts)
-                .header("X-WAB-Signature-V2", format!("sha256={signature_v2}"))
-                .body(body.clone())
-                .send()
-                .await;
-            match result {
-                Ok(resp) if resp.status().is_success() => {
-                    last_error = None;
-                    break;
-                }
-                Ok(resp) => {
-                    last_error = Some(format!("HTTP {}", resp.status()));
-                    log::warn!("webhook delivery got HTTP {} (attempt {attempt})", resp.status());
-                }
-                Err(e) => {
-                    last_error = Some(e.to_string());
-                    log::warn!("webhook delivery failed (attempt {attempt}): {e}");
-                }
-            }
+    let signature_v2 = sign(secret, &signed_v2);
+    let resp = state
+        .http
+        .post(url)
+        .timeout(ATTEMPT_TIMEOUT)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "whatsappbridge-daemon")
+        .header("X-WAB-Signature", format!("sha256={signature}"))
+        .header("X-WAB-Timestamp", &ts)
+        .header("X-WAB-Signature-V2", format!("sha256={signature_v2}"))
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(describe_reqwest_error)?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(status.as_u16())
+    } else {
+        Err(format!("HTTP {status}"))
+    }
+}
+
+/// A 4xx (other than 408/429) will not become a success by retrying: the
+/// receiver rejected the request itself.
+fn permanent_failure(error: &str) -> bool {
+    match error
+        .strip_prefix("HTTP ")
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        Some(code) => !(code == 408 || code == 429 || code >= 500),
+        None => false,
+    }
+}
+
+/// reqwest's Display embeds the request URL (which may carry credentials);
+/// only the classification and the source chain are logged.
+fn describe_reqwest_error(e: reqwest::Error) -> String {
+    let mut msg = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect error"
+    } else if e.is_request() {
+        "request error"
+    } else {
+        "error"
+    }
+    .to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
+}
+
+/// `scheme://host[:port]` only, for logs: webhook URLs may embed credentials.
+fn redact_url(url: &str) -> String {
+    match split_media_url(url) {
+        Some((scheme, host, port, _)) => {
+            format!("{scheme}://{}", url_authority(&scheme, &host, port))
         }
-        state.set_webhook_error(last_error);
-    });
+        None => "<invalid url>".to_string(),
+    }
 }
 
 fn sign(secret: &str, body: &[u8]) -> String {
@@ -106,26 +211,61 @@ fn sign(secret: &str, body: &[u8]) -> String {
     hex
 }
 
+/// Maximum redirect hops followed by `fetch_media`.
+const MAX_REDIRECTS: usize = 3;
+/// Total wall-clock budget for one media fetch (all hops and body reads).
+const FETCH_DEADLINE: Duration = Duration::from_secs(300);
+
 /// Fetches a remote media URL into memory (used by POST /api/v1/send/media
 /// and the MCP whatsapp_send_media tool). Validates scheme and target at
-/// every hop; follows up to 3 redirects manually with re-validation.
+/// every hop; follows at most `MAX_REDIRECTS` redirects manually with
+/// re-validation, and streams the body under a hard byte cap so an
+/// oversized (or chunked, length-lying) response cannot exhaust memory.
+///
+/// The validated addresses are pinned for the request (reqwest
+/// `resolve_to_addrs`), so a DNS answer that changes after validation cannot
+/// redirect the connection to a blocked target. `allow_private` is true for
+/// the admin REST path (LAN media servers are a supported use case) and false
+/// for MCP agents, which must not be able to read internal HTTP responses out
+/// through WhatsApp.
 pub async fn fetch_media(
-    state: &AppState,
     url: &str,
     max_bytes: usize,
+    allow_private: bool,
 ) -> Result<(Vec<u8>, Option<String>), String> {
-    let client = &state.http_media;
     let mut current = url.to_string();
+    let mut hops = 0usize;
+    let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
     let resp = loop {
-        validate_media_url(&current).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("fetch {url}: timed out"));
+        }
+        let (scheme, host, port, _) = split_media_url(&current)
+            .ok_or_else(|| format!("invalid media URL '{current}' (http/https only)"))?;
+        let _ = scheme;
+        let addrs = resolve_media_host(&host, port, allow_private).await?;
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
         let hop_resp = client
             .get(&current)
-            .timeout(Duration::from_secs(120))
+            .timeout(remaining)
             .send()
             .await
-            .map_err(|e| format!("fetch {url}: {e}"))?;
+            .map_err(|e| format!("fetch {url}: {}", describe_reqwest_error(e)))?;
         let status = hop_resp.status();
         if status.is_redirection() {
+            hops += 1;
+            if hops > MAX_REDIRECTS {
+                return Err(format!("fetch {url}: more than {MAX_REDIRECTS} redirects"));
+            }
             let loc = hop_resp
                 .headers()
                 .get(reqwest::header::LOCATION)
@@ -146,19 +286,28 @@ pub async fn fetch_media(
         }
         break hop_resp;
     };
+    // Cheap rejection before transferring a body the server already declared
+    // as oversized.
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("media exceeds {max_bytes} byte limit"));
+    }
     let mime = resp
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.split(';').next().unwrap_or(v).trim().to_string());
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read {url}: {e}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!("media exceeds {} byte limit", max_bytes));
+    let mut stream = resp.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|e| format!("read {url}: {}", describe_reqwest_error(e)))?;
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err(format!("media exceeds {max_bytes} byte limit"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok((bytes.to_vec(), mime))
+    Ok((bytes, mime))
 }
 
 /// Splits an absolute http(s) URL into (scheme, host, port, path-and-rest).
@@ -177,14 +326,19 @@ fn split_media_url(url: &str) -> Option<(String, String, u16, String)> {
     if authority.is_empty() {
         return None;
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        // IPv6 literal: single colon-pair inside brackets.
-        Some((h, p)) if h.starts_with('[') && h.ends_with(']') => {
-            (h.to_string(), p.parse().ok())
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        // IPv6 literal: "[addr]" or "[addr]:port".
+        let (inside, tail) = after_bracket.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            t => Some(t.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        (inside.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.parse::<u16>().ok()?)),
+            None => (authority.to_string(), None),
         }
-        Some((h, p)) if h.contains(':') => (format!("[{h}]"), p.parse().ok()),
-        Some((h, p)) => (h.to_string(), p.parse().ok()),
-        None => (authority.to_string(), None),
     };
     let host_clean = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if host_clean.is_empty() {
@@ -197,38 +351,55 @@ fn split_media_url(url: &str) -> Option<(String, String, u16, String)> {
     Some((scheme, host_clean, port, rest[end..].to_string()))
 }
 
+/// Rebuilds a URL authority, bracketing IPv6 literals and keeping the port
+/// only when it is not the scheme default.
+fn url_authority(scheme: &str, host: &str, port: u16) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let default = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    if default {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Resolves a possibly-relative Location header against the current URL.
 fn resolve_relative(base: &str, location: &str) -> Option<String> {
     if location.contains("://") {
         return Some(location.to_string());
     }
     let (scheme, host, port, path) = split_media_url(base)?;
-    let _ = port;
+    let authority = url_authority(&scheme, &host, port);
     if location.starts_with('/') {
-        Some(format!("{scheme}://{host}{location}"))
+        Some(format!("{scheme}://{authority}{location}"))
     } else {
         // Relative path without leading slash: replace the last segment.
         let up_to = path.rfind('/').map(|i| &path[..=i]).unwrap_or("/");
-        Some(format!("{scheme}://{host}{up_to}{location}"))
+        Some(format!("{scheme}://{authority}{up_to}{location}"))
     }
 }
 
-/// Rejects URLs targeting the firewall itself or link-local space: the
-/// daemon runs as root, and media uploads would otherwise let an agent
-/// exfiltrate internal GET responses via WhatsApp. Literal IPs are checked
-/// without DNS; hostnames are resolved and every returned address checked.
-async fn validate_media_url(url: &str) -> Result<(), String> {
-    let (scheme, host, port, _) = split_media_url(url)
-        .ok_or_else(|| format!("invalid media URL '{url}' (http/https only)"))?;
-    let _ = scheme;
+/// Rejects URLs targeting the firewall itself or link-local space, and (for
+/// the agent policy) any non-public network. Literal IPs are checked without
+/// DNS; hostnames are resolved and every returned address checked. The
+/// resolved addresses are returned so the caller can pin them.
+async fn resolve_media_host(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<std::net::SocketAddr>, String> {
     if host == "localhost" || host.ends_with(".localhost") {
         return Err("media URLs may not target localhost".into());
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        check_media_ip(ip)?;
-        return Ok(());
+        check_media_ip(ip, allow_private)?;
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("cannot resolve media host '{host}': {e}"))?
         .collect();
@@ -236,26 +407,69 @@ async fn validate_media_url(url: &str) -> Result<(), String> {
         return Err(format!("media host '{host}' resolves to no address"));
     }
     for addr in &addrs {
-        check_media_ip(addr.ip())?;
+        check_media_ip(addr.ip(), allow_private)?;
     }
-    Ok(())
+    Ok(addrs)
 }
 
-fn check_media_ip(ip: std::net::IpAddr) -> Result<(), String> {
-    // IpAddr::is_link_local is not stable; check per family (fe80::/10).
+/// Test-only helper: validates a URL without pinning anything.
+#[cfg(test)]
+async fn validate_media_url(url: &str) -> Result<(), String> {
+    let (_, host, port, _) = split_media_url(url)
+        .ok_or_else(|| format!("invalid media URL '{url}' (http/https only)"))?;
+    resolve_media_host(&host, port, true).await.map(|_| ())
+}
+
+fn check_media_ip(ip: std::net::IpAddr, allow_private: bool) -> Result<(), String> {
+    // Anything that can reach the firewall itself, its own services or a
+    // cloud metadata endpoint is always refused. Private ranges are refused
+    // for agents (`allow_private == false`) but allowed for the admin REST
+    // path, where media servers on the internal network are a supported use
+    // case.
+    let ip = match ip {
+        // Judge IPv4-mapped (::ffff:a.b.c.d) forms as IPv4; otherwise
+        // ::ffff:127.0.0.1 would pass the IPv6 loopback check.
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
     let blocked = match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            let first = v4.octets()[0];
+            let private = v4.is_private()
+                // 100.64.0.0/10 carrier-grade NAT
+                || (first == 100 && (v4.octets()[1] & 0xc0) == 64)
+                // 192.0.0.0/24 IETF protocol assignments
+                || (first == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 0)
+                // 198.18.0.0/15 benchmarking
+                || (first == 198 && (v4.octets()[1] & 0xfe) == 18)
+                || v4.is_documentation();
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || first == 0
+                || (!allow_private && private)
         }
         std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            // fc00::/7 unique local
+            let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+            // 2001:db8::/32 documentation
+            let documentation = segments[0] == 0x2001 && segments[1] == 0xdb8;
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (!allow_private && (unique_local || documentation))
         }
     };
     if blocked {
         Err(format!(
-            "media URLs may not target the firewall itself or link-local addresses ({ip})"
+            "media URLs may not target the firewall or a non-public address ({ip})"
         ))
     } else {
         Ok(())
@@ -276,8 +490,14 @@ mod tests {
         );
         let (_, host, port, _) = split_media_url("http://user:pw@[::1]:8080/x").unwrap();
         assert_eq!((host.as_str(), port), ("::1", 8080));
+        // Bracketed IPv6 literal without an explicit port.
+        let (_, host, port, _) = split_media_url("http://[::1]/x.jpg").unwrap();
+        assert_eq!((host.as_str(), port), ("::1", 80));
+        let (_, host, port, _) = split_media_url("https://[2001:db8::5]/m").unwrap();
+        assert_eq!((host.as_str(), port), ("2001:db8::5", 443));
         assert!(split_media_url("ftp://example.com/x").is_none());
         assert!(split_media_url("https:///nohost").is_none());
+        assert!(split_media_url("http://example.com:notaport/x").is_none());
     }
 
     #[test]
@@ -294,6 +514,16 @@ mod tests {
             resolve_relative("https://cdn.example.com/a/", "c.jpg").unwrap(),
             "https://cdn.example.com/a/c.jpg"
         );
+        // A non-default port must survive relative redirects.
+        assert_eq!(
+            resolve_relative("http://cdn.example.com:8080/a/b.jpg", "/c.jpg").unwrap(),
+            "http://cdn.example.com:8080/c.jpg"
+        );
+        // ... and an IPv6 literal must stay bracketed.
+        assert_eq!(
+            resolve_relative("http://[::1]:9000/a/b.jpg", "c.jpg").unwrap(),
+            "http://[::1]:9000/a/c.jpg"
+        );
     }
 
     #[tokio::test]
@@ -301,10 +531,87 @@ mod tests {
         assert!(validate_media_url("http://127.0.0.1:9510/x").await.is_err());
         assert!(validate_media_url("http://localhost/x.jpg").await.is_err());
         assert!(validate_media_url("http://[::1]/x.jpg").await.is_err());
-        assert!(validate_media_url("http://169.254.169.254/latest/meta-data")
-            .await
-            .is_err());
+        assert!(
+            validate_media_url("http://169.254.169.254/latest/meta-data")
+                .await
+                .is_err()
+        );
+        // IPv4-mapped loopback must not slip past the v6 checks.
+        assert!(
+            validate_media_url("http://[::ffff:127.0.0.1]/x.jpg")
+                .await
+                .is_err()
+        );
+        assert!(validate_media_url("http://0.0.0.0/x.jpg").await.is_err());
         assert!(validate_media_url("ftp://example.com/x").await.is_err());
         assert!(validate_media_url("file:///etc/passwd").await.is_err());
+    }
+
+    #[test]
+    fn check_media_ip_blocks_firewall_targets_for_everyone() {
+        for blocked in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            for allow_private in [true, false] {
+                assert!(
+                    check_media_ip(blocked.parse().unwrap(), allow_private).is_err(),
+                    "{blocked} should be blocked (allow_private={allow_private})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_policy_blocks_private_networks_but_admin_policy_allows_lan() {
+        // RFC1918 / ULA / CGNAT: fine for the admin REST path (LAN media
+        // server), refused for MCP agents.
+        for lan in [
+            "192.168.1.10",
+            "10.0.0.5",
+            "172.16.4.4",
+            "100.64.0.1",
+            "fd00::1",
+        ] {
+            assert!(
+                check_media_ip(lan.parse().unwrap(), true).is_ok(),
+                "{lan} should be allowed for admins"
+            );
+            assert!(
+                check_media_ip(lan.parse().unwrap(), false).is_err(),
+                "{lan} should be blocked for agents"
+            );
+        }
+        // Public addresses stay reachable for both policies.
+        for public in ["1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(check_media_ip(public.parse().unwrap(), true).is_ok());
+            assert!(check_media_ip(public.parse().unwrap(), false).is_ok());
+        }
+    }
+
+    #[test]
+    fn webhook_urls_are_redacted_in_logs() {
+        assert_eq!(
+            redact_url("https://user:secret@hooks.example.com:8443/a?token=1"),
+            "https://hooks.example.com:8443"
+        );
+        assert_eq!(redact_url("nonsense"), "<invalid url>");
+    }
+
+    #[test]
+    fn retry_policy_stops_on_client_errors() {
+        assert!(permanent_failure("HTTP 404 Not Found"));
+        assert!(!permanent_failure("HTTP 429 Too Many Requests"));
+        assert!(!permanent_failure("HTTP 503 Service Unavailable"));
+        assert!(!permanent_failure("connect error: connection refused"));
     }
 }

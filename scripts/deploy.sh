@@ -29,7 +29,17 @@ echo "==> Stopping service (binary may be in use)..."
 ssh $SSH_OPTS "$HOST" "sh -c '/usr/local/etc/rc.d/whatsappbridge stop; pkill -f whatsappbridge-daemon; sleep 1'"
 
 echo "==> Uploading daemon binary..."
-cat "$DAEMON_BIN" | ssh $SSH_OPTS "$HOST" "cat > /usr/local/bin/whatsappbridge-daemon"
+# Upload beside the target and rename: an interrupted transfer must not
+# leave a truncated binary that daemon(8) respawns in a loop.
+LOCAL_SIZE=$(wc -c < "$DAEMON_BIN" | tr -d ' ')
+cat "$DAEMON_BIN" | ssh $SSH_OPTS "$HOST" "cat > /usr/local/bin/whatsappbridge-daemon.new"
+REMOTE_SIZE=$(ssh $SSH_OPTS "$HOST" "wc -c < /usr/local/bin/whatsappbridge-daemon.new" | tr -d ' ')
+if [ "$LOCAL_SIZE" != "$REMOTE_SIZE" ]; then
+    echo "ERROR: daemon upload is incomplete ($REMOTE_SIZE of $LOCAL_SIZE bytes)" >&2
+    ssh $SSH_OPTS "$HOST" "rm -f /usr/local/bin/whatsappbridge-daemon.new" || true
+    exit 1
+fi
+ssh $SSH_OPTS "$HOST" "chmod 0755 /usr/local/bin/whatsappbridge-daemon.new && mv -f /usr/local/bin/whatsappbridge-daemon.new /usr/local/bin/whatsappbridge-daemon"
 
 echo "==> Setting permissions and registering plugin..."
 ssh $SSH_OPTS "$HOST" /bin/sh <<'EOF'

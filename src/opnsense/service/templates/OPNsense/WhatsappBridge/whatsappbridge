@@ -3,15 +3,21 @@
 #
 {% if helpers.exists('OPNsense.WhatsappBridge.general.enabled') and OPNsense.WhatsappBridge.general.enabled == '1' %}
 {%   set listen_addr = OPNsense.WhatsappBridge.general.listen_address|default('0.0.0.0')|trim %}
+{%   if listen_addr == '' %}{% set listen_addr = '0.0.0.0' %}{% endif %}
 {%   set listen_port = OPNsense.WhatsappBridge.general.listen_port|default('9510')|trim %}
+{# IPv6 literals need brackets in the host:port form the daemon parses. #}
+{%   set listen_host = listen_addr %}
+{%   if ':' in listen_host and not (listen_host.startswith('[') and listen_host.endswith(']')) %}
+{%     set listen_host = '[' ~ listen_host ~ ']' %}
+{%   endif %}
 {%   set data_dir = OPNsense.WhatsappBridge.general.data_dir|default('/var/db/whatsapp-bridge')|trim %}
 {%   set device_name = OPNsense.WhatsappBridge.general.device_name|default('OPNsense Bridge')|trim %}
 {%   set log_level = OPNsense.WhatsappBridge.general.log_level|default('info')|trim %}
 {%   set retention = OPNsense.WhatsappBridge.general.message_retention|default('500')|trim %}
-{%   set skip_history = '1' if OPNsense.WhatsappBridge.general.skip_history_sync|default('0') != '1' else '0' %}
+{%   set skip_history = '1' if OPNsense.WhatsappBridge.general.skip_history_sync|default('1') == '1' else '0' %}
 whatsappbridge_enable="YES"
 whatsappbridge_data_dir="{{ data_dir }}"
-whatsappbridge_listen="{{ listen_addr }}:{{ listen_port }}"
+whatsappbridge_listen="{{ listen_host }}:{{ listen_port }}"
 whatsappbridge_device_name="{{ device_name }}"
 whatsappbridge_log_level="{{ log_level }}"
 whatsappbridge_skip_history_sync="{{ skip_history }}"

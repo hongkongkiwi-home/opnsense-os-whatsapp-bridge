@@ -3,19 +3,48 @@
 # Downloads the latest release package; falls back to source + release daemon binary.
 set -eu
 
-REPO_URL="${WAB_PLUGIN_REPO_URL:-https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge}"
+REPO_URL="${WAB_PLUGIN_REPO_URL:-https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge}"
 TMPDIR="$(mktemp -d /tmp/wab-plugin-install.XXXXXX)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 LATEST=""
 if command -v fetch >/dev/null 2>&1; then
-    LATEST="$(fetch -qo - "https://api.github.com/repos/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
+    LATEST="$(fetch -qo - "https://api.github.com/repos/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
 fi
+
+# Verifies a downloaded file against a SHA256SUMS asset (sha256sum format).
+# Missing checksum data only warns: the release may predate checksum publishing.
+verify_sha256() {
+    file="$1"
+    sums="$2"
+    name="$(basename "$file")"
+    if [ ! -s "$sums" ]; then
+        echo "WARNING: no checksums published; cannot verify $name" >&2
+        return 0
+    fi
+    expected="$(awk -v f="$name" '$2 == f { print $1; exit }' "$sums")"
+    if [ -z "$expected" ]; then
+        echo "WARNING: no checksum entry for $name" >&2
+        return 0
+    fi
+    if command -v sha256 >/dev/null 2>&1; then
+        actual="$(sha256 -q "$file")"
+    else
+        actual="$(sha256sum "$file" | awk '{print $1}')"
+    fi
+    if [ "$expected" != "$actual" ]; then
+        echo "ERROR: checksum mismatch for $name" >&2
+        exit 1
+    fi
+    echo "==> Verified sha256 of $name"
+}
 
 echo "==> Downloading os-whatsapp-bridge (latest release: ${LATEST:-main})..."
 if [ -n "$LATEST" ]; then
     fetch -o "$TMPDIR/pkg" "${REPO_URL}/releases/download/${LATEST}/os-whatsapp-bridge-${LATEST#v}.pkg" 2>/dev/null || true
+    fetch -o "$TMPDIR/SHA256SUMS" "${REPO_URL}/releases/download/${LATEST}/SHA256SUMS" 2>/dev/null || true
     if [ -s "$TMPDIR/pkg" ]; then
+        verify_sha256 "$TMPDIR/pkg" "$TMPDIR/SHA256SUMS"
         echo "==> Installing release package..."
         pkg add -f "$TMPDIR/pkg"
         echo "==> os-whatsapp-bridge installed! Open OPNsense GUI -> Services -> Messaging Bridges -> WhatsApp"
@@ -38,6 +67,8 @@ if [ "$ARCH" != "amd64" ]; then
     exit 1
 fi
 fetch -o "$TMPDIR/whatsappbridge-daemon" "${REPO_URL}/releases/latest/download/whatsappbridge-daemon-freebsd-amd64"
+fetch -o "$TMPDIR/SHA256SUMS" "${REPO_URL}/releases/latest/download/SHA256SUMS" 2>/dev/null || true
+verify_sha256 "$TMPDIR/whatsappbridge-daemon" "$TMPDIR/SHA256SUMS"
 
 echo "==> Copying plugin files to /usr/local/..."
 cp -R "$SRC_DIR/src/etc" "$SRC_DIR/src/opnsense" /usr/local/

@@ -1,10 +1,10 @@
 # os-whatsapp-bridge
 
-[![CI](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/actions/workflows/release.yml)
-[![Release](https://img.shields.io/github/v/release/hongkongkiwi-home/opnsense-os-whatsapp-bridge)](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest)
+[![CI](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge)](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest)
 [![License: BSD-2-Clause](https://img.shields.io/badge/License-BSD--2--Clause-blue.svg)](LICENSE)
 
-Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents). Part of the [hongkongkiwi-home](https://github.com/hongkongkiwi-home) OPNsense plugin collection ([opnsense-packages](https://github.com/hongkongkiwi-home/opnsense-packages)).
+Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents). Part of the [hongkongkiwi-opnsense](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection ([opnsense-packages](https://github.com/hongkongkiwi-opnsense/opnsense-packages)).
 
 The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (the actively maintained pure-Rust WhatsApp multi-device library, MIT), managed through the OPNsense UI with configd service controls, syslog integration and a dashboard widget.
 
@@ -27,12 +27,12 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 
 ### Via the `opnsense-packages` repository (recommended)
 
-`os-whatsapp-bridge` is published in the unified [hongkongkiwi-home/opnsense-packages](https://github.com/hongkongkiwi-home/opnsense-packages) package repository so installs and upgrades work directly through OPNsense's plugin manager (`pkg`).
+`os-whatsapp-bridge` is published in the unified [hongkongkiwi-opnsense/opnsense-packages](https://github.com/hongkongkiwi-opnsense/opnsense-packages) package repository so installs and upgrades work directly through OPNsense's plugin manager (`pkg`).
 
 1. Register the package repository once on the OPNsense firewall (as `root`):
 
    ```sh
-   fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-home/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+   fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-opnsense/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
    ```
 
 2. Install the plugin from **System → Firmware → Plugins** in the OPNsense UI (search for `os-whatsapp-bridge`), or from the CLI:
@@ -43,19 +43,19 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 
 ### 1-line installer (latest GitHub release)
 
-Downloads and installs the latest `.pkg` from [GitHub Releases](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest) (falling back to source + the prebuilt `amd64` daemon binary):
+Downloads and installs the latest `.pkg` from [GitHub Releases](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest) (falling back to source + the prebuilt `amd64` daemon binary):
 
 ```sh
 # on the OPNsense firewall, as root
-fetch -o - https://raw.githubusercontent.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/main/scripts/install.sh | sh
+fetch -o - https://raw.githubusercontent.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/main/scripts/install.sh | sh
 ```
 
-You can also download a specific `os-whatsapp-bridge-<version>.pkg` asset from [Releases](https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge/releases/latest) and run `pkg add -f os-whatsapp-bridge-<version>.pkg`.
+You can also download a specific `os-whatsapp-bridge-<version>.pkg` asset from [Releases](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest) and run `pkg add -f os-whatsapp-bridge-<version>.pkg`.
 
 ### From your dev machine
 
 ```sh
-git clone https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge
+git clone https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge
 cd opnsense-os-whatsapp-bridge
 ./scripts/deploy.sh root@192.168.30.1     # builds the FreeBSD daemon, syncs everything, reloads OPNsense
 ```
@@ -64,7 +64,7 @@ cd opnsense-os-whatsapp-bridge
 
 ```sh
 pkg install rust git
-git clone https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge
+git clone https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge
 cd opnsense-os-whatsapp-bridge
 sh scripts/build-freebsd.sh
 sh scripts/build-pkg.sh
@@ -117,10 +117,10 @@ Base URL: `http://<router-ip>:9510` — all `/api/v1/*` endpoints need `Authoriz
 | POST | `/api/v1/groups/invite` | `{"jid", "reset": false}` → invite link |
 | POST | `/api/v1/contacts/check` | `{"users": ["+64…"]}` → registered on WhatsApp / business name |
 | POST | `/api/v1/contacts/info` | `{"users": ["+64…"]}` → about/status, picture id, business name |
-| GET | `/api/v1/media?id=…` | Download media of a stored message (decrypted; max 64 MiB, session-bound) |
-| GET | `/api/v1/messages?chat=<jid>&limit=50` | Recent received messages (ring buffer, capped by retention) |
-| GET | `/api/v1/events` | Server-sent events: `message`, `receipt`, `undecryptable`, `temporary_ban`, `connected`, `disconnected`, `pairing_qr`, `pairing_code`, `pair_success`, `logged_out`, … |
-| POST | `/api/v1/webhook/test` | Dispatch a test event to the configured webhook |
+| GET | `/api/v1/media?id=…` | Download media of a stored message (decrypted; 64 MiB plaintext cap, 404 when unknown/expired; session-bound) |
+| GET | `/api/v1/messages?chat=<jid-or-phone>&limit=50&since_id=N` | Recent received messages (ring buffer, capped by retention; newest first). `chat` accepts a phone number or jid; with `since_id` only newer messages are returned, oldest first, so a poller can advance the cursor |
+| GET | `/api/v1/events` | Server-sent events: `message`, `receipt`, `undecryptable`, `temporary_ban`, `lagged`, `connected`, `disconnected`, `pairing_qr`, `pairing_code`, `pair_success`, `logged_out`, … |
+| POST | `/api/v1/webhook/test` | Deliver a test event synchronously and report the receiver's HTTP status (`409` when no webhook is configured) |
 
 `to` accepts a bare international number (`+64211234567` → `…@s.whatsapp.net`) or a full JID (`123456789@g.us` for groups).
 
@@ -161,9 +161,9 @@ curl -N -H "Authorization: Bearer $TOKEN" $BASE/api/v1/events
 
 Signature headers: `X-WAB-Signature: sha256=<hex hmac-sha256(secret, body)>` (v1, body only) and `X-WAB-Signature-V2: sha256=<hex hmac-sha256(secret, "<X-WAB-Timestamp>.<body>")>` with an `X-WAB-Timestamp` (unix seconds) header. Prefer v2 and reject timestamps older than a few minutes — v1 is replayable. The secret is the configured **Webhook Secret**, falling back to the API token (a warning is logged when the fallback is active — set a dedicated secret so receivers do not hold full API credentials).
 
-`POST /api/v1/send/media` and the MCP media tool fetch URLs with SSRF protection: http(s) only, and targets resolving to loopback, link-local or unspecified addresses (the firewall's own services) are rejected at every redirect hop (up to 3).
+`POST /api/v1/send/media` and the MCP media tool fetch URLs with SSRF protection: http(s) only, no proxies, and the validated DNS answers are pinned for the request (a re-resolve cannot redirect it). The firewall itself, loopback, link-local, multicast and IPv4-mapped forms are always rejected, at every redirect hop (up to 3). For the MCP tool, non-public targets are rejected as well, so an agent with `send` scope cannot read internal HTTP responses out through WhatsApp; the admin REST path may still fetch from a LAN media server. Base64 payloads are capped at 64 MiB, JSON bodies at 2 MiB (96 MiB on the media route), and message text at 64 KiB.
 
-Webhook deliveries are retried up to 3 times with exponential backoff; the last failure is reported as `webhook_last_error` in `/api/v1/status`. Webhooks are best-effort at-least-once per delivery — receivers should tolerate repeats and gaps (there is no durable replay queue).
+Webhook events go through a bounded queue (512 events, 4 workers). Deliveries are retried up to 3 times with exponential backoff; 4xx responses other than 408/429 are not retried, and a success clears the error. `webhook_last_error` and `webhook_dropped` in `/api/v1/status` report the last failure and any events dropped because the queue was full. Webhooks are best-effort at-least-once per delivery — receivers should tolerate repeats and gaps (there is no durable replay queue). `POST /api/v1/webhook/test` delivers synchronously, so the UI can show the receiver's HTTP status.
 
 ## MCP endpoint (AI agents)
 
@@ -185,6 +185,8 @@ Two credential kinds, both stored under the data dir and reloadable without a re
   ```
   Agents authenticate with `Authorization: Bearer wabag_…`.
 * **OAuth 2.1 per the MCP spec** — the daemon is its own authorization server: RFC 9728 protected-resource metadata, RFC 8414 server metadata, RFC 7591 dynamic client registration, authorization-code + PKCE (S256 only), refresh-token rotation, and RFC 8707 resource binding. Spec-compliant clients discover everything from the `401` challenge on `POST /mcp`. Registration is open by design, but **tokens are only issued after a human approves the queued request** in the web UI (or `configctl whatsappbridge mcppending` / `mcpapprove <id> [scopes]` / `mcpdeny <id>`).
+
+Hardening on that flow: redirect URIs must be HTTPS (plain HTTP only for loopback callbacks), the requested `resource` must be this daemon's MCP URL, a presented authorization code is burned even when PKCE/redirect checks fail, at most 64 clients are registered (idle ones are reclaimed), JSON-RPC batches are capped at 32, and the approval screen shows the client, scopes and redirect URI so `admin` is an explicit choice. A `read`-scope agent sees the pairing state but not the live pairing code (that needs `admin`).
 
 ### Scopes and tools
 
@@ -213,7 +215,7 @@ The client gets a `401` challenge, opens the OAuth flow, and the request appears
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Enable | off | Master switch (rc.d + boot autostart) |
-| Listen address / port | `0.0.0.0:9510` | API bind; restrict via CIDRs below |
+| Listen address / port | `0.0.0.0:9510` | API bind; restrict via CIDRs below. IPv6 literals are bracketed automatically (`::` → `[::]:9510`) |
 | Data directory | `/var/db/whatsapp-bridge` | Session store (`whatsapp.db`) + `api-token` |
 | Device name | `OPNsense Bridge` | Shown in WhatsApp → Linked devices |
 | Webhook URL / secret | empty | Signed event delivery |
@@ -258,4 +260,4 @@ scripts/          build-freebsd.sh, build-pkg.sh, deploy.sh, install.sh, uninsta
 
 ## License
 
-[BSD-2-Clause](LICENSE). Maintained by [hongkongkiwi-home](https://github.com/hongkongkiwi-home). WhatsApp and the `whatsapp-rust` library are unaffected third parties; this plugin is not affiliated with Meta.
+[BSD-2-Clause](LICENSE). Maintained by [hongkongkiwi-opnsense](https://github.com/hongkongkiwi-opnsense). WhatsApp and the `whatsapp-rust` library are unaffected third parties; this plugin is not affiliated with Meta.

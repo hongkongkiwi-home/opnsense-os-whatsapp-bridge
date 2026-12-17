@@ -95,6 +95,13 @@
         <label>Log Level</label>
         <type>dropdown</type>
         <help>Syslog verbosity for the daemon (default info).</help>
+        <Options>
+            <error>error</error>
+            <warn>warn</warn>
+            <info>info</info>
+            <debug>debug</debug>
+            <trace>trace</trace>
+        </Options>
     </field>
     <field>
         <id>general.data_dir</id>

@@ -22,7 +22,17 @@ jobs:
           php tests/php_unit_test.php
       - name: Shell syntax checks
         run: |
-          sh -n scripts/*.sh src/etc/rc.d/whatsappbridge src/etc/rc.syshook.d/start/91-whatsappbridge src/opnsense/scripts/OPNsense/WhatsappBridge/*.sh
+          for f in scripts/*.sh src/etc/rc.d/whatsappbridge src/etc/rc.syshook.d/start/91-whatsappbridge src/opnsense/scripts/OPNsense/WhatsappBridge/*.sh; do sh -n "$f"; done
+      - name: Scripts are executable in the index (package install preserves modes)
+        run: |
+          fail=0
+          for f in $(git ls-files 'src/opnsense/scripts/*' 'src/etc/rc.d/*' 'src/etc/rc.syshook.d/start/*' 'scripts/*.sh'); do
+            if ! git ls-files -s "$f" | grep -q '^100755 '; then
+              echo "not executable in git: $f" >&2
+              fail=1
+            fi
+          done
+          exit $fail
       - name: XML & JSON validation
         run: |
           python3 - <<'PY'
@@ -75,14 +85,19 @@ jobs:
           release: "14.2"
           usesh: true
           prepare: |
-            pkg install -y rust
+            pkg install -y curl
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
           run: |
+            export PATH="$HOME/.cargo/bin:$PATH"
             export CARGO_BUILD_JOBS=2
             # small CI VM: skip LTO merge (biggest memory spike) and lower codegen units
             export CARGO_PROFILE_RELEASE_LTO=false
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
             sh ./scripts/build-freebsd.sh
             sh ./scripts/build-pkg.sh
+            ( cd dist && sha256 -r *.pkg whatsappbridge-daemon-freebsd-amd64 > SHA256SUMS )
+            cat dist/SHA256SUMS
             ls -lh dist/
             # keep the post-run repo sync small (target/ is multi-GB)
             rm -rf daemon/target
@@ -93,6 +108,7 @@ jobs:
           path: |
             dist/*.pkg
             dist/whatsappbridge-daemon-freebsd-amd64
+            dist/SHA256SUMS
       - name: Publish GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -100,6 +116,7 @@ jobs:
           files: |
             dist/*.pkg
             dist/whatsappbridge-daemon-freebsd-amd64
+            dist/SHA256SUMS
 
       - name: Notify opnsense-packages catalog
         if: startsWith(github.ref, 'refs/tags/v')
@@ -113,5 +130,5 @@ jobs:
           curl -fsSL -X POST \
             -H "Authorization: Bearer $PACKAGES_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/hongkongkiwi-home/opnsense-packages/dispatches \
+            https://api.github.com/repos/hongkongkiwi-opnsense/opnsense-packages/dispatches \
             -d '{"event_type":"pkg-published"}'

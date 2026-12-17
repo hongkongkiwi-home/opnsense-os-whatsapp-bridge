@@ -14,17 +14,24 @@ pub struct StoredMessage {
     pub ts: u64,
     pub chat: String,
     pub sender: String,
-    #[serde(rename = "from_me")]
+    // Every optional/defaultable field is `#[serde(default)]` so a message log
+    // written by an older (or newer) daemon version still loads instead of the
+    // whole line being dropped.
+    #[serde(rename = "from_me", default)]
     pub from_me: bool,
     pub msg_id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub kind: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
     pub mime: Option<String>,
+    #[serde(default)]
     pub read: bool,
     /// True when the original message carried downloadable media that this
     /// daemon can fetch via GET /api/v1/media?id=… (session-bound; media
     /// keys are never serialized out).
+    #[serde(default)]
     pub has_media: bool,
 }
 
@@ -70,6 +77,9 @@ struct Inner {
     client_outdated: bool,
     /// Description of the last failed webhook delivery; cleared on success.
     webhook_last_error: Option<String>,
+    /// Ids of the messages currently in the ring, so a redelivered message
+    /// (offline sync, reconnect) is not stored/broadcast/webhooked twice.
+    seen_ids: HashSet<String>,
     /// Raw serialized wa::Message per WhatsApp message id, session-bound and
     /// bounded, so forwards can reconstruct the original payload. Never
     /// persisted to disk or serialized into webhooks/API output.
@@ -96,8 +106,6 @@ pub struct AppState {
     pub cfg: crate::config::Config,
     pub token: String,
     pub http: reqwest::Client,
-    /// No-redirect client for outbound media fetches (SSRF-safe hops).
-    pub http_media: reqwest::Client,
     /// Running bot instance; replaced on pair/restart and logout.
     pub bot_handle: tokio::sync::Mutex<Option<BotHandle>>,
     /// Serializes session rebuilds.
@@ -113,6 +121,22 @@ pub struct AppState {
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
     /// Set after the first persist failure so we warn once, not per message.
     persist_warned: std::sync::atomic::AtomicBool,
+    /// Serializes appends, compaction and sidecar rewrites so the message log
+    /// can never be rewritten from under an in-flight append.
+    persist_lock: Mutex<()>,
+    /// Records appended since the last compaction (drives periodic rewrite so
+    /// messages.jsonl cannot grow without bound between daemon restarts).
+    appended_since_compact: std::sync::atomic::AtomicUsize,
+    /// Highest webhook delivery sequence whose result is recorded; older
+    /// workers finishing late must not overwrite a newer outcome.
+    webhook_done_seq: std::sync::atomic::AtomicU64,
+    /// Allocates delivery sequence numbers for the webhook queue.
+    webhook_seq: std::sync::atomic::AtomicU64,
+    /// Incremented every time the bot instance is rebuilt; lets deferred
+    /// recovery tasks detect that someone else already started a new session.
+    bot_generation: std::sync::atomic::AtomicU64,
+    /// Events dropped because the webhook queue was full.
+    webhook_dropped: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -120,15 +144,13 @@ impl AppState {
         let (events, _) = tokio::sync::broadcast::channel(512);
         let http = reqwest::Client::builder()
             .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
+            // Webhooks go straight to the configured receiver: an http_proxy
+            // from the environment would silently reroute them.
+            .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        // Media fetches follow no automatic redirects: webhook::fetch_media
-        // re-validates each hop against loopback/link-local targets instead.
-        let http_media = reqwest::Client::builder()
-            .user_agent(concat!("whatsappbridge-daemon/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // Media fetches build a per-request client with the validated
+        // addresses pinned (see webhook::fetch_media).
         let state = Self {
             mcp: cfg
                 .mcp_enabled
@@ -136,7 +158,6 @@ impl AppState {
             cfg,
             token,
             http,
-            http_media,
             bot_handle: tokio::sync::Mutex::new(None),
             restart_lock: tokio::sync::Mutex::new(()),
             manual_logout_until: std::sync::atomic::AtomicU64::new(0),
@@ -144,6 +165,12 @@ impl AppState {
             inner: Mutex::new(Inner::default()),
             events,
             persist_warned: std::sync::atomic::AtomicBool::new(false),
+            persist_lock: Mutex::new(()),
+            appended_since_compact: std::sync::atomic::AtomicUsize::new(0),
+            webhook_done_seq: std::sync::atomic::AtomicU64::new(0),
+            webhook_seq: std::sync::atomic::AtomicU64::new(0),
+            bot_generation: std::sync::atomic::AtomicU64::new(0),
+            webhook_dropped: std::sync::atomic::AtomicU64::new(0),
         };
         state.load_persisted_messages();
         state
@@ -173,46 +200,43 @@ impl AppState {
                 inner.media.insert(msg.id, meta.clone());
                 msg.has_media = true;
             }
+            inner.seen_ids.insert(msg.msg_id.clone());
             inner.messages.push_back(msg.clone());
             while inner.messages.len() > self.cfg.message_retention {
                 let dropped = inner.messages.pop_front();
                 if let Some(d) = dropped {
                     inner.media.remove(&d.id);
+                    inner.seen_ids.remove(&d.msg_id);
                 }
             }
         }
         self.persist_message(&msg);
     }
 
+    /// True when this WhatsApp message id is already in the retained ring, so
+    /// a redelivered message is not stored twice.
+    pub fn has_message(&self, msg_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .seen_ids
+            .contains(msg_id)
+    }
+
     /// Appends the message to <data_dir>/messages.jsonl so received history
     /// survives daemon restarts (session-internal media keys are never
     /// persisted — media download therefore only covers the current run).
     fn persist_message(&self, msg: &StoredMessage) {
-        use std::io::Write;
-        let path = self.cfg.data_dir.join("messages.jsonl");
-        #[cfg(unix)]
-        let result = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut f| {
-                    let line = serde_json::to_string(msg)?;
-                    writeln!(f, "{line}")
-                })
+        let Ok(mut line) = serde_json::to_string(msg) else {
+            return;
         };
-        #[cfg(not(unix))]
-        let result = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| {
-                let line = serde_json::to_string(msg)?;
-                writeln!(f, "{line}")
-            });
-        if let Err(e) = result {
+        line.push('\n');
+        let path = self.cfg.data_dir.join("messages.jsonl");
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = crate::fsutil::append_private(&path, line.as_bytes()) {
             // Warn once per process: a full /var would otherwise spam syslog
             // per message while the in-memory ring keeps working.
             if !self
@@ -223,6 +247,53 @@ impl AppState {
                     "cannot persist messages to {}: {e} (further failures silent)",
                     path.display()
                 );
+            }
+            return;
+        }
+        self.appended_since_compact
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The file is only compacted at boot otherwise: a long-lived daemon on
+        // a busy account would grow it forever. Rewrite once the log holds
+        // roughly twice the retained ring.
+        let compact_after = self.cfg.message_retention.saturating_mul(2).max(1000);
+        if self
+            .appended_since_compact
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= compact_after
+        {
+            self.compact_messages();
+        }
+    }
+
+    /// Rewrites messages.jsonl with exactly the retained ring (0600, atomic
+    /// rename) and resets the append counter. Caller holds persist_lock.
+    fn compact_messages(&self) {
+        let snapshot: Vec<StoredMessage> = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.messages.iter().cloned().collect()
+        };
+        let mut out = String::with_capacity(snapshot.len() * 128);
+        for m in &snapshot {
+            if let Ok(line) = serde_json::to_string(m) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        let path = self.cfg.data_dir.join("messages.jsonl");
+        match crate::fsutil::write_private_atomic(&path, out.as_bytes()) {
+            Ok(()) => {
+                self.appended_since_compact
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                log::debug!(
+                    "compacted {} to {} messages",
+                    path.display(),
+                    snapshot.len()
+                );
+            }
+            Err(e) => {
+                // Keep the append counter so the next message retries; the
+                // append path still works, only the file stays large.
+                log::warn!("cannot compact {}: {e}", path.display());
             }
         }
     }
@@ -235,27 +306,46 @@ impl AppState {
     /// the *newest* `message_retention` entries, re-applies persisted
     /// read-state, and compacts messages.jsonl down to the retained tail so
     /// the file cannot grow without bound.
+    ///
+    /// The file is read line by line into a bounded tail: a huge (or
+    /// corrupted) log must not be slurped into memory on a small router.
     pub fn load_persisted_messages(&self) {
         let path = self.cfg.data_dir.join("messages.jsonl");
         // Files created before the 0600 hardening keep their old mode; fix on boot.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            let _ = std::fs::set_permissions(
-                self.read_chats_path(),
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else { return };
-        let mut loaded: VecDeque<StoredMessage> = content
-            .lines()
-            .filter_map(|l| serde_json::from_str::<StoredMessage>(l).ok())
-            .collect();
-        // The file is oldest-first: drop from the front so the newest survive.
+        crate::fsutil::harden(&path);
+        crate::fsutil::harden(&self.read_chats_path());
         let retention = self.cfg.message_retention;
-        let excess = loaded.len().saturating_sub(retention);
-        loaded.drain(0..excess);
+        let mut loaded: std::collections::VecDeque<StoredMessage> =
+            std::collections::VecDeque::with_capacity(retention.min(4096));
+        if let Ok(file) = std::fs::File::open(&path) {
+            use std::io::BufRead;
+            // Longest line we accept: a message record is a few KB at most.
+            const MAX_LINE: usize = 1024 * 1024;
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if buf.len() > MAX_LINE {
+                    continue;
+                }
+                if let Ok(mut m) = serde_json::from_slice::<StoredMessage>(&buf) {
+                    // Media keys are session-bound and never persisted, so a
+                    // reloaded message can no longer serve a download.
+                    m.has_media = false;
+                    if loaded.len() == retention {
+                        loaded.pop_front();
+                    }
+                    loaded.push_back(m);
+                }
+            }
+        }
+        if loaded.is_empty() && !path.exists() {
+            return;
+        }
         let read_chats: HashSet<String> = std::fs::read_to_string(self.read_chats_path())
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -267,14 +357,17 @@ impl AppState {
         }
         {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.seen_ids.clear();
             for m in &loaded {
                 inner.next_msg_id = inner.next_msg_id.max(m.id);
+                inner.seen_ids.insert(m.msg_id.clone());
             }
             inner.messages = loaded.clone();
             inner.read_chats = read_chats;
         }
         // Compact: rewrite the store with only the retained tail (atomic
-        // tmp+rename; a torn write would just cost one bad line on next load).
+        // tmp+rename with mode 0600 — a torn write would just cost one bad
+        // line on next load, and the history must never be world-readable).
         let mut out = String::with_capacity(loaded.len() * 128);
         for m in &loaded {
             if let Ok(line) = serde_json::to_string(m) {
@@ -282,10 +375,11 @@ impl AppState {
                 out.push('\n');
             }
         }
-        let tmp = path.with_extension("jsonl.tmp");
-        if std::fs::write(&tmp, out).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if let Err(e) = crate::fsutil::write_private_atomic(&path, out.as_bytes()) {
+            log::warn!("cannot compact {}: {e}", path.display());
         }
+        self.appended_since_compact
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn recent_messages(&self, chat: Option<&str>, limit: usize) -> Vec<StoredMessage> {
@@ -300,33 +394,58 @@ impl AppState {
             .collect()
     }
 
+    /// Incremental poll: messages with `id > since_id`, oldest first, capped
+    /// at `limit`. Ascending order lets a consumer advance `since_id` to the
+    /// newest returned id without skipping anything it has not seen.
+    pub fn messages_since(
+        &self,
+        chat: Option<&str>,
+        since_id: u64,
+        limit: usize,
+    ) -> Vec<StoredMessage> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .messages
+            .iter()
+            .filter(|m| m.id > since_id && chat.is_none_or(|c| m.chat == c))
+            .take(limit.clamp(1, 1000))
+            .cloned()
+            .collect()
+    }
+
     pub fn set_connected(&self, connected: bool) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).connected = connected;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connected = connected;
     }
 
     /// Marks every stored incoming message of `chat` as read. Returns the
     /// number of messages flipped. The chat is remembered in a sidecar file
     /// so the read-state survives restarts.
     pub fn mark_chat_read(&self, chat: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut n = 0;
-        for m in inner.messages.iter_mut() {
-            if m.chat == chat && !m.from_me && !m.read {
-                m.read = true;
-                n += 1;
+        let (n, raw) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut n = 0;
+            for m in inner.messages.iter_mut() {
+                if m.chat == chat && !m.from_me && !m.read {
+                    m.read = true;
+                    n += 1;
+                }
             }
-        }
-        if n > 0 || inner.read_chats.insert(chat.to_string()) {
+            if n == 0 && !inner.read_chats.insert(chat.to_string()) {
+                return 0;
+            }
+            if n > 0 {
+                inner.read_chats.insert(chat.to_string());
+            }
             let raw = serde_json::to_string(&inner.read_chats).unwrap_or_else(|_| "[]".into());
-            let _ = std::fs::write(self.read_chats_path(), raw);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    self.read_chats_path(),
-                    std::fs::Permissions::from_mode(0o600),
-                );
-            }
+            (n, raw)
+        };
+        // Write outside the lock: file I/O must not stall status/message reads.
+        if let Err(e) = crate::fsutil::write_private_atomic(&self.read_chats_path(), raw.as_bytes())
+        {
+            log::warn!("cannot persist read state: {e}");
         }
         n
     }
@@ -369,11 +488,18 @@ impl AppState {
     }
 
     pub fn set_phone(&self, phone: Option<String>) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).phone = phone;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .phone = phone;
     }
 
     pub fn set_pair_error(&self, err: String) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pairing.last_error = Some(err);
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pairing
+            .last_error = Some(err);
     }
 
     pub fn set_qr(&self, code: String, ttl: Duration) {
@@ -394,28 +520,89 @@ impl AppState {
     }
 
     pub fn note_restart(&self) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).restarts += 1;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .restarts += 1;
     }
     /// Records a server-side temporary ban; `/api/v1/status` reports it until
     /// the deadline passes.
-    pub fn set_ban(&self, code: String, expire_secs: u64, message: Option<String>, url: Option<String>) {
+    pub fn set_ban(
+        &self,
+        code: String,
+        expire_secs: u64,
+        message: Option<String>,
+        url: Option<String>,
+    ) {
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() + expire_secs)
             .unwrap_or(0);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.ban = Some(BanInfo { code, expire_secs, expires_at, message, url });
+        inner.ban = Some(BanInfo {
+            code,
+            expire_secs,
+            expires_at,
+            message,
+            url,
+        });
     }
     /// Records the server-pushed retirement deadline for this build.
     pub fn set_client_expiration(&self, expires_at: Option<i64>) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).client_expires_at = expires_at;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .client_expires_at = expires_at;
     }
     pub fn set_client_outdated(&self, outdated: bool) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).client_outdated = outdated;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .client_outdated = outdated;
     }
-    /// Records the last webhook delivery failure (cleared by a success).
-    pub fn set_webhook_error(&self, error: Option<String>) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).webhook_last_error = error;
+    /// Records the result of a webhook delivery. `seq` orders deliveries so a
+    /// worker that finishes late cannot overwrite a newer outcome.
+    pub fn set_webhook_result(&self, seq: u64, error: Option<String>) {
+        use std::sync::atomic::Ordering;
+        let mut current = self.webhook_done_seq.load(Ordering::Relaxed);
+        while seq > current {
+            match self.webhook_done_seq.compare_exchange_weak(
+                current,
+                seq,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .webhook_last_error = error;
+                    return;
+                }
+                Err(seen) => current = seen,
+            }
+        }
+    }
+    /// Counts an event dropped because the webhook queue was full.
+    pub fn note_webhook_dropped(&self) {
+        self.webhook_dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Allocates the ordering number for one webhook delivery.
+    pub fn next_webhook_seq(&self) -> u64 {
+        self.webhook_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+    /// Records that a new bot instance is being built.
+    pub fn note_bot_generation(&self) {
+        self.bot_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The current bot instance generation (see `note_bot_generation`).
+    pub fn bot_generation(&self) -> u64 {
+        self.bot_generation
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Keeps the raw serialized message for session-bound forwarding. Bounded;
     /// the oldest entry is evicted first. Never persisted to disk.
@@ -481,7 +668,10 @@ impl AppState {
 
     /// Whether the active session is paired (logged in).
     pub async fn is_logged_in(&self) -> bool {
-        self.client().await.map(|c| c.is_logged_in()).unwrap_or(false)
+        self.client()
+            .await
+            .map(|c| c.is_logged_in())
+            .unwrap_or(false)
     }
 
     /// Live session info derived from the current client, when one is running.
@@ -498,10 +688,14 @@ impl AppState {
                         "phone": pn,
                     })
                 }
-                None => serde_json::json!({"running": false, "logged_in": false, "socket_connected": false, "phone": null}),
+                None => {
+                    serde_json::json!({"running": false, "logged_in": false, "socket_connected": false, "phone": null})
+                }
             },
             // A rebuild is in flight; report the paused state.
-            Err(_) => serde_json::json!({"running": false, "logged_in": false, "socket_connected": false, "phone": null}),
+            Err(_) => {
+                serde_json::json!({"running": false, "logged_in": false, "socket_connected": false, "phone": null})
+            }
         }
     }
 
@@ -538,10 +732,7 @@ impl AppState {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             // Bans expire silently: only surface a deadline still in the future.
-            ban = inner
-                .ban
-                .clone()
-                .filter(|b| b.expires_at > now_secs);
+            ban = inner.ban.clone().filter(|b| b.expires_at > now_secs);
             client_expires_at = inner.client_expires_at;
             client_outdated = inner.client_outdated;
             webhook_last_error = inner.webhook_last_error.clone();
@@ -585,6 +776,9 @@ impl AppState {
             "client_expires_at": client_expires_at,
             "client_outdated": client_outdated,
             "webhook_last_error": webhook_last_error,
+            "webhook_dropped": self
+                .webhook_dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
             "listen": self.cfg.listen.to_string(),
             "pairing": {
                 "qr_active": qr_expires_secs > 0,
@@ -598,7 +792,12 @@ impl AppState {
     }
 
     fn last_pair_error(&self) -> Option<String> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).pairing.last_error.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pairing
+            .last_error
+            .clone()
     }
 
     pub fn config_summary(&self) -> serde_json::Value {

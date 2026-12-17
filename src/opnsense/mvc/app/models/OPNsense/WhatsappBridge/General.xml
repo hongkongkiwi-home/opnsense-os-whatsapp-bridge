@@ -10,8 +10,8 @@
         <listen_address type="TextField">
             <Default>0.0.0.0</Default>
             <Required>Y</Required>
-            <Mask>/^[0-9a-fA-F.:]{1,45}$/</Mask>
-            <ValidationMessage>Listen address must be an IPv4 or IPv6 address.</ValidationMessage>
+            <Mask>/^[0-9a-fA-F.:\[\]]{1,45}$/</Mask>
+            <ValidationMessage>Listen address must be an IPv4 or IPv6 address (IPv6 literals may be bracketed).</ValidationMessage>
         </listen_address>
         <listen_port type="PortField">
             <Default>9510</Default>

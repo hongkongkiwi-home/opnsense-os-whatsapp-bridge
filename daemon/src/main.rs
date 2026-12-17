@@ -3,6 +3,7 @@
 mod api;
 mod config;
 mod events;
+mod fsutil;
 mod httpclient;
 mod mcp;
 mod mcp_auth;
@@ -50,6 +51,9 @@ fn main() {
 
 async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&cfg.data_dir)?;
+    // The data dir holds the session store and token; keep it owner-only even
+    // when the daemon is started outside rc.d (which already sets umask 077).
+    fsutil::harden_dir(&cfg.data_dir);
     let token = cfg.resolve_token()?;
     let state = Arc::new(AppState::new(cfg.clone(), token));
     if cfg.mcp_enabled {
@@ -78,9 +82,14 @@ async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     {
         let st = state.clone();
+        let tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            shutdown_signal(st).await;
-            let _ = shutdown_tx.send(true);
+            wait_for_stop_signal().await;
+            log::info!("shutdown signal received");
+            // Latch first so the HTTP server starts draining immediately,
+            // then take the bot down (bounded) while clients finish.
+            let _ = tx.send(true);
+            stop_current_bot(&st).await;
         });
     }
     let wait_for_shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -101,7 +110,12 @@ async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
     // the drain get bounded: open SSE connections never finish on their own.
     let drain_rx = shutdown_rx.clone();
     tokio::select! {
-        _ = server => {},
+        result = server => {
+            match result {
+                Ok(()) => log::info!("http api stopped"),
+                Err(e) => log::error!("http api failed: {e}"),
+            }
+        }
         _ = async {
             wait_for_shutdown(drain_rx).await;
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
@@ -109,6 +123,9 @@ async fn run(cfg: config::Config) -> Result<(), Box<dyn std::error::Error>> {
             log::info!("graceful window elapsed; exiting for open SSE clients");
         }
     }
+    // Whatever ended the server, do not leave a live WhatsApp session behind.
+    let _ = shutdown_tx.send(true);
+    stop_current_bot(&state).await;
     Ok(())
 }
 
@@ -129,16 +146,26 @@ async fn start_bot(state: Arc<AppState>, wipe_session: bool) -> Result<(), Strin
     state.clear_pairing();
     state.set_connected(false);
     state.note_restart();
+    state.note_bot_generation();
 
     let db_path = state.cfg.db_path().display().to_string();
     let backend = whatsapp_rust::store::SqliteStore::open(&db_path)
         .await
         .map_err(|e| format!("open session store: {e}"))?;
+    // sqlite creates the store (and its -wal/-shm siblings) with the process
+    // umask; the session credentials must not be world-readable.
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = state.cfg.db_path().as_os_str().to_owned();
+        p.push(suffix);
+        fsutil::harden(std::path::Path::new(&p));
+    }
     let handler_state = state.clone();
     let mut builder = whatsapp_rust::bot::Bot::builder()
         .with_backend(backend)
         .with_transport_factory(whatsapp_rust::transport::TokioWebSocketTransportFactory::new())
-        .with_http_client(httpclient::ReqwestHttpClient::new().map_err(|e| format!("http client: {e}"))?)
+        .with_http_client(
+            httpclient::ReqwestHttpClient::new().map_err(|e| format!("http client: {e}"))?,
+        )
         .with_runtime(whatsapp_rust::TokioRuntime)
         .with_push_name(state.cfg.device_name.clone())
         .on_event(move |event, client| {
@@ -192,7 +219,7 @@ async fn stop_current_bot(state: &Arc<AppState>) {
     }
 }
 
-async fn shutdown_signal(state: Arc<AppState>) {
+async fn wait_for_stop_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -211,6 +238,4 @@ async fn shutdown_signal(state: Arc<AppState>) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    log::info!("shutdown signal received");
-    stop_current_bot(&state).await;
 }

@@ -86,7 +86,9 @@ impl Config {
             .filter(|v| !v.trim().is_empty());
         Ok(Self {
             listen,
-            token: std::env::var("WHATSAPP_TOKEN").ok().filter(|v| !v.trim().is_empty()),
+            token: std::env::var("WHATSAPP_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
             webhook_url: std::env::var("WHATSAPP_WEBHOOK_URL")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
@@ -110,21 +112,49 @@ impl Config {
 
     /// Loads the API token from the explicit env, the token file, or generates one.
     pub fn resolve_token(&self) -> Result<String, String> {
-        if let Some(t) = self.token.as_deref().filter(|t| t.len() >= 16) {
+        const MIN_TOKEN_LEN: usize = 16;
+        if let Some(t) = self.token.as_deref().filter(|t| t.len() >= MIN_TOKEN_LEN) {
             return Ok(t.to_string());
         }
         let token_file = self.data_dir.join("api-token");
         if let Ok(existing) = std::fs::read_to_string(&token_file) {
             let trimmed = existing.trim().to_string();
-            if trimmed.len() >= 16 {
+            if trimmed.len() >= MIN_TOKEN_LEN {
+                // Heal installs created before the 0600 hardening (or restored
+                // from a backup with looser modes): the token is a bearer
+                // credential for the whole API.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &token_file,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
                 return Ok(trimmed);
             }
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
         std::fs::create_dir_all(&self.data_dir)
             .map_err(|e| format!("cannot create {}: {e}", self.data_dir.display()))?;
-        std::fs::write(&token_file, format!("{token}\n"))
-            .map_err(|e| format!("cannot write {}: {e}", token_file.display()))?;
+        // Create with 0600 from the first byte: a world-readable window
+        // between write and chmod would leak the token.
+        #[cfg(unix)]
+        let write_result = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&token_file)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, format!("{token}\n").as_bytes())
+                })
+        };
+        #[cfg(not(unix))]
+        let write_result = std::fs::write(&token_file, format!("{token}\n"));
+        write_result.map_err(|e| format!("cannot write {}: {e}", token_file.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -136,25 +166,36 @@ impl Config {
 
     /// True when the remote IP is allowed to call the API.
     pub fn ip_allowed(&self, ip: IpAddr) -> bool {
-        if self.allowed_cidrs.is_empty() {
-            return true;
-        }
-        self.allowed_cidrs.iter().any(|(base, bits)| match (base, ip) {
+        self.allowed_cidrs.is_empty() || cidr_match(&self.allowed_cidrs, ip)
+    }
+}
+
+/// True when `ip` falls inside any of the (address, prefix) networks.
+/// IPv4-mapped IPv6 peers (`::ffff:a.b.c.d`, the normal shape for IPv4
+/// clients on a dual-stack listener) are compared in their IPv4 form.
+pub fn cidr_match(cidrs: &[(IpAddr, u8)], ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    cidrs
+        .iter()
+        .any(|(base, bits)| match (base.to_canonical(), ip) {
             (IpAddr::V4(b), IpAddr::V4(i)) => {
-                let b = u32::from(*b);
-                let i = u32::from(i);
-                let mask = if *bits == 0 { 0 } else { u32::MAX << (32 - *bits) };
-                b & mask == i & mask
+                let mask = if *bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - *bits)
+                };
+                u32::from(b) & mask == u32::from(i) & mask
             }
             (IpAddr::V6(b), IpAddr::V6(i)) => {
-                let b = u128::from(*b);
-                let i = u128::from(i);
-                let mask = if *bits == 0 { 0 } else { u128::MAX << (128 - *bits) };
-                b & mask == i & mask
+                let mask = if *bits == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - *bits)
+                };
+                u128::from(b) & mask == u128::from(i) & mask
             }
             _ => false,
         })
-    }
 }
 
 #[cfg(test)]
@@ -185,5 +226,18 @@ mod tests {
         assert!(cfg.ip_allowed(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
         assert!(!cfg.ip_allowed(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6))));
         assert!(!cfg.ip_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn cidr_matching_handles_v4_mapped_peers() {
+        let cidrs = parse_cidrs("192.168.30.0/24,2001:db8::/32").unwrap();
+        // Dual-stack listeners report IPv4 peers as ::ffff:a.b.c.d.
+        assert!(cidr_match(&cidrs, "::ffff:192.168.30.7".parse().unwrap()));
+        assert!(cidr_match(&cidrs, "192.168.30.7".parse().unwrap()));
+        assert!(cidr_match(&cidrs, "2001:db8::5".parse().unwrap()));
+        assert!(!cidr_match(&cidrs, "192.168.31.7".parse().unwrap()));
+        assert!(!cidr_match(&cidrs, "::ffff:192.168.31.7".parse().unwrap()));
+        // Cross-family addresses never match.
+        assert!(!cidr_match(&cidrs, "::1".parse().unwrap()));
     }
 }

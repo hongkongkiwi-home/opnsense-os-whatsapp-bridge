@@ -81,7 +81,9 @@ assertTrue(strpos($aclXml, 'api/whatsappbridge/*') !== false, 'ACL covers api ro
 // 4. Configd actions reference the deployed scripts and cover the API surface.
 $actions = file_get_contents("$root/src/opnsense/service/conf/actions.d/actions_whatsappbridge.conf");
 foreach (['reconfigure', 'start', 'stop', 'restart', 'status', 'token', 'logs',
-          'paircode', 'paircancel', 'pairrestart', 'qr', 'logout', 'sendtext', 'webhooktest'] as $action) {
+          'paircode', 'paircancel', 'pairrestart', 'qr', 'logout', 'sendtext', 'sendtextjson',
+          'sendmedia', 'webhooktest', 'tools', 'mcpagents', 'mcpagentadd', 'mcppending',
+          'mcpapprove'] as $action) {
     assertTrue(preg_match('/\[' . preg_quote($action, '/') . '\]/', $actions) === 1, "configd action: {$action}");
 }
 assertTrue(
@@ -118,8 +120,15 @@ $serviceCtrl = (string)file_get_contents(
 );
 foreach (['reconfigureAction', 'startAction', 'stopAction', 'restartAction', 'statusAction',
           'tokenAction', 'pairCodeAction', 'pairCancelAction', 'pairRestartAction', 'qrAction',
-          'logoutAction', 'sendTextAction', 'webhookTestAction', 'logsAction'] as $method) {
+          'logoutAction', 'sendTextAction', 'sendMediaAction', 'toolsAction',
+          'webhookTestAction', 'logsAction'] as $method) {
     assertTrue(strpos($serviceCtrl, "function {$method}") !== false, "ServiceController has {$method}");
 }
+
+// 8. The plugin template must render a parseable host:port for IPv6 too.
+$template = (string)file_get_contents(
+    "$root/src/opnsense/service/templates/OPNsense/WhatsappBridge/whatsappbridge"
+);
+assertTrue(strpos($template, "listen_host") !== false, 'template brackets IPv6 listen addresses');
 
 echo "OK: all os-whatsapp-bridge unit tests passed.\n";

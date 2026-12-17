@@ -1,20 +1,39 @@
 //! HTTP API: token-authenticated REST + SSE endpoints plus the embedded web UI.
 
 use crate::state::AppState;
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, Sse};
-use axum::body::Body;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use whatsapp_rust::waproto::whatsapp as wa;
+
+/// Maps a (remote-supplied) MIME type onto a safe attachment extension.
+fn media_extension(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/3gpp" => "3gp",
+        "video/quicktime" => "mov",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" | "audio/aac" => "m4a",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        _ => "bin",
+    }
+}
 
 /// GET /api/v1/media?id=<stored message id> — downloads and decrypts the
 /// media attached to a received message. Requires an active session.
@@ -28,7 +47,7 @@ async fn media_download(
     };
     let (msg, media) = match state.message_with_media(id) {
         Some(v) => v,
-        None => return bad_request(format!("no stored media for id {id}")),
+        None => return not_found(format!("no stored media for id {id}")),
     };
     let client = match state.client().await {
         Some(c) => c,
@@ -54,13 +73,16 @@ async fn media_download(
         Err(e) => return bad_request(format!("invalid media parameters: {e}")),
     };
     match client
-        .download(&params, whatsapp_rust::download::DownloadLimits::new(
-            // Bounded so a malicious/huge media item cannot buffer the router
-            // out of memory. 64 MiB plaintext matches the outbound fetch_media
-            // policy; the wire budget covers encryption padding overhead.
-            68 * 1024 * 1024,
-            64 * 1024 * 1024,
-        ))
+        .download(
+            &params,
+            whatsapp_rust::download::DownloadLimits::new(
+                // Bounded so a malicious/huge media item cannot buffer the router
+                // out of memory. 64 MiB plaintext matches the outbound fetch_media
+                // policy; the wire budget covers encryption padding overhead.
+                68 * 1024 * 1024,
+                64 * 1024 * 1024,
+            ),
+        )
         .await
     {
         Ok(bytes) => {
@@ -70,17 +92,29 @@ async fn media_download(
                 .mime
                 .unwrap_or_else(|| "application/octet-stream".into())
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '/' | '.' | '-' | '+' | ';' | ' ' | '='))
+                .filter(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(*c, '/' | '.' | '-' | '+' | ';' | ' ' | '=')
+                })
                 .collect();
             let mime = mime.trim().to_string();
-            let mime = if mime.is_empty() { "application/octet-stream".to_string() } else { mime };
+            let mime = if mime.is_empty() {
+                "application/octet-stream".to_string()
+            } else {
+                mime
+            };
+            let filename = format!("media-{id}.{}", media_extension(&mime));
             (
                 StatusCode::OK,
                 [
                     (axum::http::header::CONTENT_TYPE, mime),
                     (
                         axum::http::header::CONTENT_DISPOSITION,
-                        format!("attachment; filename=\"media-{id}\""),
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
                     ),
                 ],
                 Body::from(bytes),
@@ -107,7 +141,10 @@ async fn send_reaction(State(state): State<SharedState>, Json(body): Json<Value>
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let from_me = body.get("from_me").and_then(|v| v.as_bool()).unwrap_or(false);
+    let from_me = body
+        .get("from_me")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let sender_raw = body.get("sender").and_then(|v| v.as_str()).unwrap_or("");
     let to_jid = match parse_target(to) {
         Ok(j) => j,
@@ -134,7 +171,9 @@ async fn send_reaction(State(state): State<SharedState>, Json(body): Json<Value>
         Err(e) => return bad_request(format!("invalid message reference: {e}")),
     };
     match client.send_reaction(&target, &emoji).await {
-        Ok(result) => Json(json!({"ok": true, "message_id": result.message_id.to_string()})).into_response(),
+        Ok(result) => {
+            Json(json!({"ok": true, "message_id": result.message_id.to_string()})).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": format!("reaction failed: {e}")})),
@@ -150,7 +189,10 @@ async fn revoke_message(State(state): State<SharedState>, Json(body): Json<Value
     ) else {
         return bad_request("missing 'to' / 'msg_id' fields".into());
     };
-    let from_me = body.get("from_me").and_then(|v| v.as_bool()).unwrap_or(false);
+    let from_me = body
+        .get("from_me")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let sender_raw = body.get("sender").and_then(|v| v.as_str()).unwrap_or("");
     let to_jid = match parse_target(to) {
         Ok(j) => j,
@@ -177,7 +219,9 @@ async fn revoke_message(State(state): State<SharedState>, Json(body): Json<Value
         Err(e) => return bad_request(format!("invalid message reference: {e}")),
     };
     match client.revoke_message(&target).await {
-        Ok(result) => Json(json!({"ok": true, "message_id": result.message_id.to_string()})).into_response(),
+        Ok(result) => {
+            Json(json!({"ok": true, "message_id": result.message_id.to_string()})).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": format!("revoke failed: {e}")})),
@@ -198,9 +242,18 @@ async fn chat_read(State(state): State<SharedState>, Json(body): Json<Value>) ->
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let flipped = state.mark_chat_read(&chat_jid.to_string());
-    match client.chat_actions().mark_chat_as_read(&chat_jid, true, None).await {
-        Ok(()) => Json(json!({"ok": true, "chat": chat_jid.to_string(), "messages_marked": flipped})).into_response(),
+    match client
+        .chat_actions()
+        .mark_chat_as_read(&chat_jid, true, None)
+        .await
+    {
+        // Only mirror the state locally once WhatsApp accepted the update:
+        // a failed send must not leave the bridge reporting a chat as read.
+        Ok(()) => {
+            let flipped = state.mark_chat_read(&chat_jid.to_string());
+            Json(json!({"ok": true, "chat": chat_jid.to_string(), "messages_marked": flipped}))
+                .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": format!("mark read failed: {e}")})),
@@ -249,6 +302,9 @@ async fn message_edit(State(state): State<SharedState>, Json(body): Json<Value>)
     if text.is_empty() {
         return bad_request("text must not be empty".into());
     }
+    if text.len() > MAX_TEXT_BYTES {
+        return bad_request(format!("text exceeds the {MAX_TEXT_BYTES} byte limit"));
+    }
     let chat = match parse_target(chat_raw) {
         Ok(j) => j,
         Err(e) => return bad_request(e),
@@ -283,10 +339,10 @@ async fn message_edit(State(state): State<SharedState>, Json(body): Json<Value>)
         .edit_message(whatsapp_rust::EditRequest::new(reference, content))
         .await
     {
-        Ok(res) => {
-            Json(json!({"ok": true, "message_id": res.message_id.to_string(), "to": res.to.to_string()}))
-                .into_response()
-        }
+        Ok(res) => Json(
+            json!({"ok": true, "message_id": res.message_id.to_string(), "to": res.to.to_string()}),
+        )
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": format!("edit failed: {e}")})),
@@ -321,10 +377,11 @@ async fn message_forward(State(state): State<SharedState>, Json(body): Json<Valu
     let Some(raw) = state.raw_message(msg_id) else {
         return bad_request("original message payload is no longer available".into());
     };
-    let content = match {
+    let decoded = {
         use whatsapp_rust::waproto::protobuf::Message as _;
         whatsapp_rust::waproto::whatsapp::Message::decode(&mut &raw[..])
-    } {
+    };
+    let content = match decoded {
         Ok(m) => m,
         Err(e) => return bad_request(format!("stored payload unreadable: {e}")),
     };
@@ -333,10 +390,10 @@ async fn message_forward(State(state): State<SharedState>, Json(body): Json<Valu
         Err(resp) => return resp,
     };
     match client.forward_message(to, &content).await {
-        Ok(res) => {
-            Json(json!({"ok": true, "message_id": res.message_id.to_string(), "to": res.to.to_string()}))
-                .into_response()
-        }
+        Ok(res) => Json(
+            json!({"ok": true, "message_id": res.message_id.to_string(), "to": res.to.to_string()}),
+        )
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": format!("forward failed: {e}")})),
@@ -465,21 +522,19 @@ async fn groups_create(State(state): State<SharedState>, Json(body): Json<Value>
     let Some(subject) = body.get("subject").and_then(|v| v.as_str()) else {
         return bad_request("missing 'subject' field".into());
     };
-    let members: Vec<whatsapp_rust::Jid> = match body
-        .get("members")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
+    let members: Vec<whatsapp_rust::Jid> =
+        match body.get("members").and_then(|v| v.as_array()).map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str())
                 .map(parse_target)
                 .collect::<Vec<Result<whatsapp_rust::Jid, String>>>()
         }) {
-        Some(list) => match list.into_iter().collect::<Result<Vec<_>, String>>() {
-            Ok(v) => v,
-            Err(e) => return bad_request(e),
-        },
-        None => Vec::new(),
-    };
+            Some(list) => match list.into_iter().collect::<Result<Vec<_>, String>>() {
+                Ok(v) => v,
+                Err(e) => return bad_request(e),
+            },
+            None => Vec::new(),
+        };
     if members.len() > 1024 {
         return bad_request("members must contain at most 1024 entries".into());
     }
@@ -594,7 +649,10 @@ async fn groups_update(State(state): State<SharedState>, Json(body): Json<Value>
         );
     }
     if let Some(announce) = body.get("announce").and_then(|v| v.as_bool()) {
-        step!("announce", client.groups().set_announce(jid.clone(), announce));
+        step!(
+            "announce",
+            client.groups().set_announce(jid.clone(), announce)
+        );
     }
     if let Some(locked) = body.get("locked").and_then(|v| v.as_bool()) {
         step!("locked", client.groups().set_locked(jid.clone(), locked));
@@ -608,11 +666,16 @@ async fn groups_update(State(state): State<SharedState>, Json(body): Json<Value>
         );
     }
     if applied.is_empty() {
-        return bad_request("nothing to update: provide subject/description/announce/locked/ephemeral_secs".into());
+        return bad_request(
+            "nothing to update: provide subject/description/announce/locked/ephemeral_secs".into(),
+        );
     }
     Json(json!({"ok": true, "applied": applied})).into_response()
 }
-async fn groups_participants(State(state): State<SharedState>, Json(body): Json<Value>) -> Response {
+async fn groups_participants(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Response {
     let Some(jid) = parse_group_jid(&body) else {
         return bad_request("missing 'jid' field (group jid)".into());
     };
@@ -621,21 +684,19 @@ async fn groups_participants(State(state): State<SharedState>, Json(body): Json<
         .and_then(|v| v.as_str())
         .unwrap_or("add")
         .to_ascii_lowercase();
-    let members: Vec<whatsapp_rust::Jid> = match body
-        .get("members")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
+    let members: Vec<whatsapp_rust::Jid> =
+        match body.get("members").and_then(|v| v.as_array()).map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str())
                 .map(parse_target)
                 .collect::<Vec<Result<whatsapp_rust::Jid, String>>>()
         }) {
-        Some(list) => match list.into_iter().collect::<Result<Vec<_>, String>>() {
-            Ok(v) => v,
-            Err(e) => return bad_request(e),
-        },
-        None => Vec::new(),
-    };
+            Some(list) => match list.into_iter().collect::<Result<Vec<_>, String>>() {
+                Ok(v) => v,
+                Err(e) => return bad_request(e),
+            },
+            None => Vec::new(),
+        };
     if members.is_empty() {
         return bad_request("missing 'members' field (array of phone numbers or jids)".into());
     }
@@ -644,14 +705,34 @@ async fn groups_participants(State(state): State<SharedState>, Json(body): Json<
         Err(resp) => return resp,
     };
     let outcome = match action.as_str() {
-        "add" => client.groups().add_participants(jid.clone(), &members).await,
-        "remove" => client.groups().remove_participants(jid.clone(), &members).await,
-        "promote" => client.groups().promote_participants(jid.clone(), &members).await,
-        "demote" => client.groups().demote_participants(jid.clone(), &members).await,
+        "add" => {
+            client
+                .groups()
+                .add_participants(jid.clone(), &members)
+                .await
+        }
+        "remove" => {
+            client
+                .groups()
+                .remove_participants(jid.clone(), &members)
+                .await
+        }
+        "promote" => {
+            client
+                .groups()
+                .promote_participants(jid.clone(), &members)
+                .await
+        }
+        "demote" => {
+            client
+                .groups()
+                .demote_participants(jid.clone(), &members)
+                .await
+        }
         other => {
             return bad_request(format!(
                 "unsupported action '{other}' (add|remove|promote|demote)"
-            ))
+            ));
         }
     };
     match outcome {
@@ -700,8 +781,6 @@ fn parse_group_jid(body: &Value) -> Option<whatsapp_rust::Jid> {
         .filter(|j| j.server == whatsapp_rust::Server::Group)
 }
 
-
-
 type SharedState = Arc<AppState>;
 
 pub fn router(state: SharedState) -> Router {
@@ -715,7 +794,12 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/pair/restart", post(pair_restart))
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/send/text", post(send_text))
-        .route("/api/v1/send/media", post(send_media))
+        // Only the media endpoint needs the large body limit; everything else
+        // keeps axum's 2 MiB default (see the final layer in `router`).
+        .route(
+            "/api/v1/send/media",
+            post(send_media).layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+        )
         .route("/api/v1/send/reaction", post(send_reaction))
         .route("/api/v1/message/revoke", post(revoke_message))
         .route("/api/v1/message/edit", post(message_edit))
@@ -757,10 +841,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(webui))
         .merge(protected)
         .merge(mcp)
-        // axum defaults to a 2 MiB body limit, which breaks the documented
-        // base64 media path; 128 MiB covers a 64 MiB fetch + b64 overhead
-        // while still capping request sizes.
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        // Anything that accepts JSON stays at 2 MiB; /api/v1/send/media opts
+        // into 96 MiB on its own route (64 MiB payload + base64 overhead).
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -772,11 +855,36 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
-async fn webui() -> impl IntoResponse {
+async fn webui() -> Response {
+    // Fresh per-response nonce: the UI's single inline script is allowed,
+    // nothing else is (no external origins at all).
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let html = crate::webui::HTML.replace("__CSP_NONCE__", &nonce);
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
+         img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+         frame-ancestors 'none'"
+    );
     (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        crate::webui::HTML,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/html; charset=utf-8".to_string(),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_string(),
+            ),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY".to_string()),
+            (
+                axum::http::header::REFERRER_POLICY,
+                "no-referrer".to_string(),
+            ),
+            (axum::http::header::CONTENT_SECURITY_POLICY, csp),
+        ],
+        html,
     )
+        .into_response()
 }
 
 // ---------------------------------------------------------------- middleware
@@ -845,15 +953,27 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn unauthorized(msg: &str) -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": msg}))).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"ok": false, "error": msg})),
+    )
+        .into_response()
 }
 
 fn bad_request(msg: String) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": msg}))).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"ok": false, "error": msg})),
+    )
+        .into_response()
 }
 
 fn conflict(msg: String) -> Response {
-    (StatusCode::CONFLICT, Json(json!({"ok": false, "error": msg}))).into_response()
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"ok": false, "error": msg})),
+    )
+        .into_response()
 }
 
 fn unavailable(msg: String) -> Response {
@@ -954,13 +1074,21 @@ async fn pair_restart(State(state): State<SharedState>) -> Response {
 }
 
 async fn logout(State(state): State<SharedState>) -> Response {
-    state.note_manual_logout();
     if let Some(client) = state.client().await {
         if !client.is_logged_in() {
             return conflict("not paired".into());
         }
-        let report = client.logout().await;
-        log::info!("logout completed: {:?}", report.shutdown);
+        // Only a logout we are actually about to perform should suppress the
+        // server-side auto-recovery window.
+        state.note_manual_logout();
+        // A wedged socket must not hang the request (or the service stop that
+        // follows it); the local wipe below is safe either way.
+        match tokio::time::timeout(Duration::from_secs(15), client.logout()).await {
+            Ok(report) => log::info!("logout completed: {:?}", report.shutdown),
+            Err(_) => log::warn!("logout timed out; wiping the local session anyway"),
+        }
+    } else {
+        state.note_manual_logout();
     }
     // Wipe the local session so the next pairing is clean.
     if let Err(e) = crate::start_bot(state.clone(), true).await {
@@ -985,13 +1113,98 @@ pub(crate) fn parse_target(raw: &str) -> Result<whatsapp_rust::Jid, String> {
             .parse()
             .map_err(|_| format!("invalid jid '{trimmed}'"));
     }
+    // Accept human formatting (spaces, dashes, parens, a leading '+'), but
+    // reject anything else: silently extracting digits from arbitrary text
+    // would turn "abc123456" into a delivery attempt.
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ' | '.'))
+    {
+        return Err(format!(
+            "invalid phone number '{trimmed}' (digits, spaces, '+', '-', '(' and ')' only)"
+        ));
+    }
     let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() < 6 {
-        return Err(format!("invalid phone number '{trimmed}'"));
+    if !(6..=20).contains(&digits.len()) {
+        return Err(format!(
+            "invalid phone number '{trimmed}' (expected 6-20 digits including the country code)"
+        ));
     }
     format!("{digits}@s.whatsapp.net")
         .parse()
         .map_err(|_| format!("invalid phone number '{trimmed}'"))
+}
+
+/// Largest text body accepted by send/edit, in bytes (WhatsApp's own ceiling).
+pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
+
+/// Percent-encodes a query-string value (RFC 3986 unreserved bytes kept).
+pub(crate) fn urlencode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Largest media payload accepted by any send path (base64 or URL fetch).
+pub(crate) const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decodes the media payload of a send request: either `b64` (optionally a
+/// `data:` URI, whose type is honoured) or `url`, which is fetched with the
+/// SSRF guards in `webhook::fetch_media`. Returns the bytes plus the
+/// Content-Type advertised by the origin, when known. Shared by the REST
+/// handler (admin policy: private networks allowed) and the MCP tool (agent
+/// policy: public addresses only).
+pub(crate) async fn read_media_payload(
+    body: &Value,
+    allow_private: bool,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    if let Some(b64) = body.get("b64").and_then(|v| v.as_str()) {
+        let mut mime = None;
+        let mut payload = b64.trim();
+        if let Some((head, rest)) = b64.split_once(',')
+            && let Some(meta) = head.strip_prefix("data:")
+        {
+            mime = meta
+                .split(';')
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            payload = rest.trim();
+        }
+        // Reject oversized payloads before allocating the decode buffer.
+        if payload.len() / 4 * 3 > MAX_MEDIA_BYTES {
+            return Err(format!("media exceeds {MAX_MEDIA_BYTES} byte limit"));
+        }
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload)
+            .map_err(|e| format!("invalid base64 payload: {e}"))?;
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(format!("media exceeds {MAX_MEDIA_BYTES} byte limit"));
+        }
+        return Ok((bytes, mime));
+    }
+    if let Some(url) = body.get("url").and_then(|v| v.as_str()) {
+        return crate::webhook::fetch_media(url, MAX_MEDIA_BYTES, allow_private).await;
+    }
+    Err("provide either 'url' or 'b64' for the media payload".into())
+}
+
+/// Last path segment of a URL, usable as an attachment filename.
+pub(crate) fn filename_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.rsplit('/').next()?;
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '"'))
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 async fn require_client(state: &SharedState) -> Result<Arc<whatsapp_rust::Client>, Response> {
@@ -1017,6 +1230,9 @@ async fn send_text(State(state): State<SharedState>, Json(body): Json<Value>) ->
     };
     if text.is_empty() {
         return bad_request("'text' must not be empty".into());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return bad_request(format!("'text' exceeds the {MAX_TEXT_BYTES} byte limit"));
     }
     let to = match parse_target(to_raw) {
         Ok(jid) => jid,
@@ -1061,7 +1277,13 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
     let filename = body
         .get("filename")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| {
+            // Documents fetched by URL keep a sensible attachment name.
+            body.get("url")
+                .and_then(|v| v.as_str())
+                .and_then(filename_from_url)
+        });
     let mime_override = body
         .get("mime")
         .and_then(|v| v.as_str())
@@ -1071,29 +1293,7 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
         .get("duration")
         .and_then(|v| v.as_u64())
         .map(|v| v.min(u32::MAX as u64) as u32);
-
-    let bytes: Vec<u8> = if let Some(b64) = body.get("b64").and_then(|v| v.as_str()) {
-        let stripped = b64.split(',').next_back().unwrap_or(b64);
-        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, stripped.trim()) {
-            Ok(bytes) => bytes,
-            Err(e) => return bad_request(format!("invalid base64 payload: {e}")),
-        }
-    } else if let Some(url) = body.get("url").and_then(|v| v.as_str()) {
-        match crate::webhook::fetch_media(&state, url, 64 * 1024 * 1024).await {
-            Ok((bytes, _)) => bytes,
-            Err(e) => return bad_request(e),
-        }
-    } else {
-        return bad_request("provide either 'url' or 'b64' for the media payload".into());
-    };
-    if bytes.is_empty() {
-        return bad_request("media payload is empty".into());
-    }
-
-    let client = match require_client(&state).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    // Validate the kind before fetching/decoding up to 64 MiB for it.
     let media_type = match media_kind.as_str() {
         "image" => whatsapp_rust::wacore::download::MediaType::Image,
         "video" => whatsapp_rust::wacore::download::MediaType::Video,
@@ -1103,8 +1303,23 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
         other => {
             return bad_request(format!(
                 "unsupported media type '{other}' (image|video|audio|voice|document|sticker)"
-            ))
+            ));
         }
+    };
+
+    let (bytes, fetched_mime) = match read_media_payload(&body, true).await {
+        Ok(v) => v,
+        Err(e) => return bad_request(e),
+    };
+    // Explicit override wins, then the origin's Content-Type.
+    let mime_override = mime_override.or(fetched_mime);
+    if bytes.is_empty() {
+        return bad_request("media payload is empty".into());
+    }
+
+    let client = match require_client(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
     };
     let upload = match client
         .upload(
@@ -1120,7 +1335,7 @@ async fn send_media(State(state): State<SharedState>, Json(body): Json<Value>) -
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"ok": false, "error": format!("upload failed: {e}")})),
             )
-                .into_response()
+                .into_response();
         }
     };
 
@@ -1199,31 +1414,83 @@ async fn messages(
         .get("limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(50);
-    let chat = params.get("chat").map(|s| s.as_str());
+    // Stored chats are keyed by jid; accept the bare phone number the UI asks
+    // for and normalise it, falling back to a literal match.
+    let chat = params
+        .get("chat")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            parse_target(s)
+                .map(|j| j.to_string())
+                .unwrap_or_else(|_| s.to_string())
+        });
+    let since_id: Option<u64> = params.get("since_id").and_then(|v| v.parse().ok());
+    let messages = match since_id {
+        // Incremental poll: oldest-first so the caller can advance since_id.
+        Some(since) => state.messages_since(chat.as_deref(), since, limit),
+        None => state.recent_messages(chat.as_deref(), limit),
+    };
     Json(json!({
         "ok": true,
-        "messages": state.recent_messages(chat, limit),
+        "messages": messages,
     }))
 }
 
-async fn webhook_test(State(state): State<SharedState>) -> impl IntoResponse {
+async fn webhook_test(State(state): State<SharedState>) -> Response {
+    if state.cfg.webhook_url.is_none() {
+        return conflict("no webhook URL configured; set one under Settings first".into());
+    }
     let payload = json!({
         "event": "webhook_test",
         "data": {"version": crate::state::DAEMON_VERSION},
     });
-    crate::webhook::dispatch(&state, &payload);
-    Json(json!({"ok": true, "message": "test event dispatched"}))
+    // Deliver synchronously: the operator wants to know whether the receiver
+    // accepted the event, not that a task was spawned.
+    match crate::webhook::deliver_now(&state, &payload).await {
+        Ok(status) => Json(json!({
+            "ok": true,
+            "status": status,
+            "message": format!("test event delivered (HTTP {status})"),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
 }
 
-async fn events(
-    State(state): State<SharedState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, Infallible>>> {
+async fn events(State(state): State<SharedState>) -> Response {
     let rx = state.subscribe();
-    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|item| {
-        item.ok()
-            .map(|value| Ok(axum::response::sse::Event::default().data(value.to_string())))
-    });
-    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(
+        |item| -> Option<Result<axum::response::sse::Event, Infallible>> {
+            match item {
+                Ok(value) => Some(Ok(
+                    axum::response::sse::Event::default().data(value.to_string())
+                )),
+                // A slow consumer loses events instead of stalling the daemon.
+                // Say so, so the client knows to re-read /api/v1/messages
+                // rather than assume it saw everything.
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(missed)) => {
+                    let notice = json!({"event": "lagged", "missed": missed});
+                    Some(Ok(
+                        axum::response::sse::Event::default().data(notice.to_string())
+                    ))
+                }
+            }
+        },
+    );
+    let mut response = Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response();
+    // The stream carries message content; keep proxies from caching it.
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 // ------------------------------------------------------- MCP admin endpoints
@@ -1232,7 +1499,9 @@ async fn events(
 // script can manage agent tokens and approve OAuth requests even though the
 // MCP endpoint itself uses separate, scoped credentials.
 
-fn mcp_store_or_conflict(state: &SharedState) -> Result<std::sync::Arc<crate::mcp_auth::McpStore>, Response> {
+fn mcp_store_or_conflict(
+    state: &SharedState,
+) -> Result<std::sync::Arc<crate::mcp_auth::McpStore>, Response> {
     state
         .mcp
         .clone()
@@ -1253,7 +1522,7 @@ async fn mcp_agents_list(State(state): State<SharedState>) -> Response {
                 "scopes": a.scopes,
                 "enabled": a.enabled,
                 "created_unix": a.created_unix,
-                "token_prefix": a.token.chars().take(12).collect::<String>(),
+                "token_id": crate::mcp_auth::McpStore::token_hint(&a.token),
             })
         })
         .collect();
@@ -1383,8 +1652,19 @@ async fn mcp_approve(State(state): State<SharedState>, Json(body): Json<Value>) 
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let request_id = body.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
-    let decision = body.get("decision").and_then(|v| v.as_str()).unwrap_or("approve");
+    let request_id = body
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let decision = body
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("approve");
+    if decision != "approve" && decision != "deny" {
+        return bad_request(format!(
+            "decision must be 'approve' or 'deny' (got '{decision}')"
+        ));
+    }
     if decision == "deny" {
         return match store.deny_pending(request_id) {
             Ok(true) => Json(json!({"ok": true, "denied": request_id})).into_response(),
@@ -1407,13 +1687,19 @@ async fn mcp_approve(State(state): State<SharedState>, Json(body): Json<Value>) 
     }
     match store.approve_pending(request_id, scopes_override.as_deref()) {
         Ok((code, redirect_uri, oauth_state)) => {
-            log::info!("mcp oauth request '{}' approved (scope: {})", request_id, code.scope);
+            log::info!(
+                "mcp oauth request '{}' approved (scope: {})",
+                request_id,
+                code.scope
+            );
             // Build the full redirect URL so an admin can recover a client
             // whose waiting page was already closed.
             let sep = if redirect_uri.contains('?') { '&' } else { '?' };
-            let mut redirect_url = format!("{redirect_uri}{sep}code={}", code.code);
+            // Percent-encode: `state` is client-controlled and may contain
+            // '&' or '#'; a raw splice would corrupt the callback URL.
+            let mut redirect_url = format!("{redirect_uri}{sep}code={}", urlencode(&code.code));
             if !oauth_state.is_empty() {
-                redirect_url.push_str(&format!("&state={}", oauth_state));
+                redirect_url.push_str(&format!("&state={}", urlencode(&oauth_state)));
             }
             Json(json!({
                 "ok": true,
@@ -1430,5 +1716,9 @@ async fn mcp_approve(State(state): State<SharedState>, Json(body): Json<Value>) 
 }
 
 fn not_found(msg: String) -> Response {
-    (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": msg}))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"ok": false, "error": msg})),
+    )
+        .into_response()
 }

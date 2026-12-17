@@ -133,7 +133,7 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
     </div>
     <div class="head-right">
       <span id="hero-pill" class="pill off"><span class="dot"></span><span id="hero-text">connecting…</span></span>
-      <button class="ghost danger" id="btn-logout" style="display:none">&#128279; Unlink</button>
+      <button class="danger" id="btn-logout" style="display:none">&#128279; Unlink</button>
     </div>
   </header>
 
@@ -191,7 +191,7 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
         <div class="row" style="align-items:stretch">
           <button class="big" id="btn-qr-start">&#128247; Pair with QR code</button>
           <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:260px">
-            <input id="phone" placeholder="+64 21 234 5678" style="flex:1;min-width:0">
+            <input id="phone" placeholder="+64 21 234 5678" aria-label="Phone number with country code" style="flex:1;min-width:0">
             <button class="ghost" id="btn-code-get">Pairing code</button>
           </div>
         </div>
@@ -236,29 +236,25 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
         <button class="ghost" id="btn-code-cancel" style="padding:5px 12px;font-size:12px">Cancel</button></div>
       </div>
 
-      <div id="pair-wait" class="hidden" style="margin-top:14px">
-        <span class="spin"></span><span class="hint">Waiting for your phone to approve the link…</span>
-      </div>
-    </div>
-
     <!-- send -->
     <div class="card" id="card-send">
       <h2>Send a message</h2>
       <div class="row" style="margin-top:0">
-        <input id="to" placeholder="+64 21 234 5678 or 123456789@g.us" style="flex:1;min-width:220px">
-        <input id="text" placeholder="Hello from your router" style="flex:2;min-width:220px">
+        <input id="to" placeholder="+64 21 234 5678 or 123456789@g.us" aria-label="Recipient" style="flex:1;min-width:220px">
+        <input id="text" placeholder="Hello from your router" aria-label="Message text" style="flex:2;min-width:220px">
         <button id="btn-send">&#10148; Send</button>
       </div>
       <div class="row">
-        <select id="mtype" style="min-width:110px">
+        <select id="mtype" aria-label="Media type" style="min-width:110px">
           <option value="image">image</option>
           <option value="video">video</option>
           <option value="audio">audio</option>
+          <option value="voice">voice</option>
           <option value="document">document</option>
           <option value="sticker">sticker</option>
         </select>
-        <input id="murl" placeholder="https://example.com/photo.jpg  (media URL)" style="flex:2;min-width:220px">
-        <input id="mcap" placeholder="caption / filename (optional)" style="flex:1;min-width:180px">
+        <input id="murl" placeholder="https://example.com/photo.jpg  (media URL)" aria-label="Media URL" style="flex:2;min-width:220px">
+        <input id="mcap" placeholder="caption / filename (optional)" aria-label="Caption or filename" style="flex:1;min-width:180px">
         <button class="ghost" id="btn-send-media">Send media</button>
       </div>
       <p class="hint" style="margin-top:8px">Bare numbers go to individual chats; group IDs end in
@@ -281,7 +277,7 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
       </div>
 
       <div class="row" style="margin-top:14px">
-        <input id="mcp-agent-name" placeholder="agent name (e.g. claude-home)" style="min-width:220px">
+        <input id="mcp-agent-name" placeholder="agent name (e.g. claude-home)" aria-label="Agent name" style="min-width:220px">
         <select id="mcp-agent-scopes" style="min-width:160px">
           <option value="read">read-only</option>
           <option value="read send">read + send</option>
@@ -323,10 +319,10 @@ pre.curl{background:#0a1120;border:1px solid var(--line);border-radius:10px;padd
     </footer>
   </div>
 
-  <div class="toasts" id="toasts"></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 'use strict';
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem('wab-token') || '';
@@ -349,27 +345,39 @@ function toast(text, kind) {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, Object.assign({}, opts, {
-    headers: Object.assign({ 'Authorization': 'Bearer ' + token }, opts.headers || {})
-  }));
+  const headers = Object.assign({ 'Authorization': 'Bearer ' + token }, opts.headers || {});
+  // axum's JSON extractor requires this; fetch would otherwise send
+  // text/plain and every POST would be rejected with 415.
+  if (opts.body != null && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
   if (res.status === 401) { showTokenGate('Invalid or missing token.'); throw new Error('unauthorized'); }
   return res.json().catch(() => ({ ok: false, error: res.status + ' ' + res.statusText }));
 }
 
+let gateShown = false;
 function showTokenGate(err) {
+  if (es) { es.close(); es = null; }
   $('tokenbox').classList.remove('hidden');
   $('app').classList.add('hidden');
-  if (err) { $('token-err').textContent = err; $('token-err').style.display = 'block'; }
-  $('token').focus();
+  const box = $('token-err');
+  if (err) { box.textContent = err; box.style.display = 'block'; }
+  else { box.style.display = 'none'; }
+  // A 401 means the stored token is dead: forget it so polling stops instead
+  // of hammering the API (and re-showing the gate) every few seconds.
+  if (err) { token = ''; localStorage.removeItem('wab-token'); }
+  // Focus once, not on every failed poll while the user types/pastes.
+  if (!gateShown) { gateShown = true; $('token').focus(); }
 }
 
 $('btn-token').onclick = () => {
   token = $('token').value.trim();
   if (!token) return;
+  gateShown = false;
   localStorage.setItem('wab-token', token);
   $('tokenbox').classList.add('hidden');
   $('app').classList.remove('hidden');
-  refreshAll(); connectSse();
+  $('token-err').style.display = 'none';
+  refreshAll();
 };
 
 function setHero(kind, text) {
@@ -462,11 +470,10 @@ function renderStatus(s) {
   } else {
     showPairPanel('pair-idle');
   }
-  $('pair-wait').classList.add('hidden');
 }
 
 function hideAllPairPanels() {
-  ['pair-idle','pair-qr','pair-code','pair-generating','pair-wait'].forEach(id => $(id).classList.add('hidden'));
+  ['pair-idle','pair-qr','pair-code','pair-generating'].forEach(id => $(id).classList.add('hidden'));
 }
 function showPairPanel(id) {
   hideAllPairPanels();
@@ -484,6 +491,7 @@ function renderQr(data) {
 }
 
 async function refreshStatus() {
+  if (!token) return;
   try {
     const s = await api('/api/v1/status');
     if (s && s.ok) renderStatus(s);
@@ -502,12 +510,15 @@ async function refreshMessages() {
   if (!d.ok) return;
   const box = $('msgs');
   if (!d.messages.length) { box.innerHTML = '<div class="hint">No messages received yet.</div>'; return; }
-  box.innerHTML = d.messages.map(m => `
+  box.innerHTML = d.messages.map(m => {
+    const kind = m.type || m.kind || 'message';
+    return `
     <div class="msgrow">
       <span class="who ${m.from_me ? 'me' : ''}" title="${esc(m.chat)}">${esc(m.from_me ? 'me' : m.sender)}</span>
-      <span class="txt">${esc(m.text || '[' + m.kind + ']')} <span class="tag">${esc(m.kind)}</span></span>
+      <span class="txt">${esc(m.text || '[' + kind + ']')} <span class="tag">${esc(kind)}</span></span>
       <span class="when">${hhmmss(m.ts * 1000)}</span>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 function tick() {
@@ -532,7 +543,9 @@ setInterval(() => { if (phase === 'qr') refreshQr(); }, 2000);
 setInterval(() => { if (phase === 'connected') refreshMessages(); }, 5000);
 
 function connectSse() {
-  if (!token || es) return;
+  if (!token) return;
+  // Reconnect with the current token (a stale stream 401s and stays closed).
+  if (es) { es.close(); es = null; }
   es = new EventSource('/api/v1/events?token=' + encodeURIComponent(token));
   es.onmessage = (e) => {
     try {
@@ -552,12 +565,17 @@ function connectSse() {
       if (kind === 'message') refreshMessages();
     } catch (_) {}
   };
-  es.onerror = () => {};
+  es.onerror = () => {
+    // Browser retries transient drops; a 401 closes the stream permanently.
+    if (es && es.readyState === EventSource.CLOSED) { es.close(); es = null; }
+  };
 }
 
 // ---------- actions ----------
 $('btn-qr-start').onclick = $('btn-qr-refresh').onclick = async (e) => {
-  e.currentTarget.disabled = true;
+  // currentTarget is null once the handler awaits: keep the element.
+  const btn = e.currentTarget;
+  btn.disabled = true;
   generatingUntil = now() + GEN_WINDOW;
   phase = 'generating';
   try {
@@ -570,7 +588,7 @@ $('btn-qr-start').onclick = $('btn-qr-refresh').onclick = async (e) => {
     generatingUntil = 0;
     refreshStatus();
   }
-  e.currentTarget.disabled = false;
+  btn.disabled = false;
 };
 
 $('btn-code-get').onclick = async () => {
@@ -708,6 +726,8 @@ async function refreshMcp() {
     if (mcpEnabled === false) {
       st.textContent = 'disabled';
       st.className = 'badge';
+      // No point polling three admin endpoints that 409 every time.
+      if (mcpTimer) { clearInterval(mcpTimer); mcpTimer = null; }
       return;
     }
     st.textContent = 'enabled';
@@ -721,9 +741,10 @@ async function refreshMcp() {
     plist.forEach(p => {
       pbox.appendChild(mcpRow(
         '<span class="who">' + esc(p.client_name) + '</span> ' +
-        '<span class="txt">requests <b>' + esc(p.scope) + '</b> · id <span class="mono">' + esc(p.request_id) + '</span></span>',
+        '<span class="txt">requests <b>' + esc(p.scope) + '</b><br>' +
+        'redirect: <span class="mono">' + esc(p.redirect_uri) + '</span> · id <span class="mono">' + esc(p.request_id) + '</span></span>',
         '', [
-          { label: 'Approve', onclick: () => mcpDecide(p.request_id, 'approve', p.scope) },
+          { label: esc(p.scope).includes('admin') ? 'Approve (incl. admin)' : 'Approve', onclick: () => mcpDecide(p.request_id, 'approve', p.scope) },
           { label: 'Deny', danger: true, onclick: () => mcpDecide(p.request_id, 'deny') }
         ]));
     });
@@ -775,6 +796,8 @@ async function mcpDecide(requestId, decision, scope) {
     const narrowed = prompt('Grant scopes (space separated, may narrow):', scope);
     if (narrowed === null) return;
     body.scopes = narrowed.trim().split(/\s+/).filter(Boolean);
+    if (body.scopes.includes('admin') &&
+        !confirm('Grant FULL admin access (pairing, unlink, delete messages, group management)?')) return;
   }
   const d = await mcpCall('/api/v1/mcp/approve', { method: 'POST', body: JSON.stringify(body) });
   if (!d || !d.ok) { toast((d && d.error) || 'Failed.', 'err'); return; }
@@ -793,7 +816,7 @@ $('btn-mcp-add').onclick = async () => {
   const name = $('mcp-agent-name').value.trim();
   if (!name) { toast('Enter an agent name.', 'warn'); return; }
   const scopes = $('mcp-agent-scopes').value.trim().split(/\s+/);
-  if (scopes.includes('admin') && !confirm('Grant FULL admin access (pairing, logout, delete messages) to "' + name + '"?')) return;
+  if (scopes.includes('admin') && !confirm('Grant FULL admin access (pairing, logout, delete messages) to "' + name + '"?\n\nThe token is shown once — store it now.')) return;
   const d = await mcpCall('/api/v1/mcp/agents', { method: 'POST', body: JSON.stringify({ name, scopes }) });
   if (!d || !d.ok) { toast((d && d.error) || 'Failed.', 'err'); return; }
   const banner = $('mcp-token-banner');
@@ -805,13 +828,24 @@ $('btn-mcp-add').onclick = async () => {
   refreshMcp();
 };
 
-if (!token) showTokenGate();
-else { refreshAll(); connectSse(); setInterval(refreshMcp, 8000); }
+// Do not leave a freshly minted token on screen when the tab is hidden.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    const banner = $('mcp-token-banner');
+    banner.textContent = '';
+    banner.style.display = 'none';
+  }
+});
 
+if (!token) showTokenGate();
+else refreshAll();
+
+let mcpTimer = null;
 async function refreshAll() {
   try { await refreshStatus(); } catch (e) { return; }
   refreshMcp();
   connectSse();
+  if (!mcpTimer) mcpTimer = setInterval(refreshMcp, 8000);
 }
 </script>
 </body>

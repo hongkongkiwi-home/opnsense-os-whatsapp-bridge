@@ -55,13 +55,13 @@ origin: "net/os-whatsapp-bridge"
 categories: ["net"]
 licenses: ["BSD2CLAUSE"]
 comment: "Always-on WhatsApp bridge daemon with a REST/SSE API"
-www: "https://github.com/hongkongkiwi-home/opnsense-os-whatsapp-bridge"
+www: "https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge"
 maintainer: "andy@starship.nexus"
 prefix: "/"
 abi: "${ABI}"
 desc: "OPNsense plugin hosting an always-on WhatsApp bridge (whatsapp-rust based daemon) with a token-authenticated REST and SSE API, QR/pairing-code linking, webhooks, message history and a dashboard UI."
 scripts: {
-  post-install: "if [ -f /usr/local/etc/rc.d/configd ]; then /usr/local/etc/rc.d/configd restart; fi\nif [ -f /usr/local/opnsense/mvc/script/run_migrations.php ]; then /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/WhatsappBridge; fi\nif [ -x /usr/local/sbin/configctl ]; then /usr/local/sbin/configctl template reload OPNsense/WhatsappBridge >/dev/null 2>&1 || true; /usr/local/sbin/configctl template reload OPNsense/Syslog >/dev/null 2>&1 || true; /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true; fi\nif [ -f /usr/local/etc/rc.configure_plugins ]; then /usr/local/etc/rc.configure_plugins POST_INSTALL; fi\n/usr/local/etc/rc.syshook.d/start/91-whatsappbridge >/dev/null 2>&1 || true"
+  post-install: "if [ -f /usr/local/etc/rc.d/configd ]; then /usr/local/etc/rc.d/configd restart; fi\nif [ -f /usr/local/opnsense/mvc/script/run_migrations.php ]; then /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/WhatsappBridge; fi\nif [ -x /usr/local/sbin/configctl ]; then /usr/local/sbin/configctl template reload OPNsense/WhatsappBridge >/dev/null 2>&1 || true; /usr/local/sbin/configctl template reload OPNsense/Syslog >/dev/null 2>&1 || true; /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true; fi\nrm -f /var/lib/php/cache/_usr_local_opnsense_mvc_app_views_opnsense_whatsappbridge*.php >/dev/null 2>&1 || true\nif [ -f /usr/local/etc/rc.configure_plugins ]; then /usr/local/etc/rc.configure_plugins POST_INSTALL; fi\n/usr/local/etc/rc.syshook.d/start/91-whatsappbridge >/dev/null 2>&1 || true"
   pre-deinstall: "[ -x /usr/local/etc/rc.d/whatsappbridge ] && /usr/local/etc/rc.d/whatsappbridge stop >/dev/null 2>&1 || true"
   post-deinstall: "if [ -f /usr/local/etc/rc.configure_plugins ]; then /usr/local/etc/rc.configure_plugins POST_DEINSTALL; fi\necho 'WhatsApp Bridge session data kept in /var/db/whatsapp-bridge; remove it manually if desired.'"
 }

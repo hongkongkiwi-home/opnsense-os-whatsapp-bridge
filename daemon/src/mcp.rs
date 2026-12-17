@@ -20,22 +20,22 @@
 //! the `admin` scope, which is never granted by default.
 
 use crate::mcp_auth::{
-    canonical_resource, constant_time_eq, has_scope, new_id, now_unix, parse_scopes, Caller,
-    PendingAuth, PENDING_TTL_SECS,
+    Caller, PENDING_TTL_SECS, PendingAuth, canonical_resource, constant_time_eq, has_scope, new_id,
+    now_unix, parse_scopes,
 };
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 type SharedState = Arc<AppState>;
@@ -46,6 +46,8 @@ const FALLBACK_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2025-03-26"];
 /// POST bodies carry send_media base64 payloads; allow room for them.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// A JSON-RPC batch may not fan out into an unbounded number of tool calls.
+const MAX_BATCH: usize = 32;
 
 /// Mounted by `api::router` only when `cfg.mcp_enabled`.
 pub fn router(state: SharedState) -> Router<SharedState> {
@@ -97,17 +99,18 @@ async fn mcp_gate_mw(
                 .into_response();
         }
     }
+    // Bearer auth applies only to the MCP endpoint itself; the OAuth and
+    // well-known routes are unauthenticated by design and do not carry an
+    // MCP-Protocol-Version header.
+    if request.uri().path() != "/mcp" {
+        return next.run(request).await;
+    }
     if let Err(e) = protocol_version_ok(&headers) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": e})),
         )
             .into_response();
-    }
-    // Bearer auth applies only to the MCP endpoint itself; the OAuth and
-    // well-known routes are unauthenticated by design.
-    if request.uri().path() != "/mcp" {
-        return next.run(request).await;
     }
     let Some(token) = bearer_token(&headers) else {
         return unauthorized_challenge(&state, &headers, "missing bearer token");
@@ -139,12 +142,16 @@ fn host_of(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    headers
+    let raw = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+        .and_then(|v| v.to_str().ok())?;
+    // RFC 6750: the scheme is case-insensitive.
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 fn protocol_version_ok(headers: &HeaderMap) -> Result<(), String> {
@@ -161,7 +168,9 @@ fn protocol_version_ok(headers: &HeaderMap) -> Result<(), String> {
 /// 401 carrying the RFC 9728 challenge so spec-compliant clients (Claude Code,
 /// Cursor, ...) kick off OAuth discovery on their own.
 fn unauthorized_challenge(state: &SharedState, headers: &HeaderMap, msg: &str) -> Response {
-    let base = metadata_base(state, headers).trim_end_matches('/').to_string();
+    let base = metadata_base(state, headers)
+        .trim_end_matches('/')
+        .to_string();
     let challenge =
         format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
     (
@@ -202,6 +211,13 @@ async fn mcp_post(
     };
     // JSON-RPC batch (supported by 2025-03-26 clients; removed in 2025-06-18).
     if let Some(items) = msg.as_array() {
+        if items.len() > MAX_BATCH {
+            return rpc_http(rpc_error(
+                None,
+                -32600,
+                &format!("batch too large (max {MAX_BATCH} requests)"),
+            ));
+        }
         let mut out = Vec::new();
         for item in items {
             if let Some(resp) = dispatch(&state, &caller, item).await {
@@ -282,7 +298,10 @@ async fn dispatch(state: &SharedState, caller: &Caller, msg: &Value) -> Option<V
         "tools/list" => respond(json!({"tools": tools_for(caller)})),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let kind = if caller.is_oauth {
                 format!("oauth:{}", caller.client_id.as_deref().unwrap_or("?"))
             } else {
@@ -322,18 +341,17 @@ struct ToolDef {
 
 impl ToolDef {
     fn to_json(&self) -> Value {
-        let mut annotations = json!({});
-        if self.read_only {
-            annotations["readOnlyHint"] = json!(true);
-        }
-        if self.destructive {
-            annotations["destructiveHint"] = json!(true);
-        }
         json!({
             "name": self.name,
             "description": self.description,
             "inputSchema": self.schema,
-            "annotations": annotations,
+            // Both hints are always present: omitted destructiveHint is
+            // treated as "may destroy" by some clients.
+            "annotations": {
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.destructive,
+                "idempotentHint": self.read_only,
+            },
         })
     }
 }
@@ -371,8 +389,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "whatsapp_list_groups",
             scope: "read",
-            description:
-                "List WhatsApp groups the device participates in (jid, subject, participant count).",
+            description: "List WhatsApp groups the device participates in (jid, subject, participant count).",
             schema: str_schema(&[]),
             read_only: true,
             destructive: false,
@@ -391,7 +408,7 @@ fn tool_defs() -> Vec<ToolDef> {
                 add_prop(
                     &mut s,
                     "limit",
-                    json!({"type": "integer", "description": "max messages (default 50)"}),
+                    json!({"type": "integer", "minimum": 1, "maximum": 1000, "description": "max messages (default 50)"}),
                 );
                 s
             },
@@ -412,16 +429,44 @@ fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "whatsapp_send_media",
             scope: "send",
-            description:
-                "Send an image/video/audio/document/sticker. Payload via base64 (`b64`) or URL (`url`).",
+            description: "Send an image/video/audio/voice/document/sticker. Payload via base64 (`b64`) or URL (`url`).",
             schema: {
                 let mut s = str_schema(&[("to", "recipient phone number or jid", true)]);
-                add_prop(&mut s, "type", json!({"type": "string", "description": "image|video|audio|document|sticker (default image)"}));
-                add_prop(&mut s, "b64", json!({"type": "string", "description": "base64-encoded media bytes"}));
-                add_prop(&mut s, "url", json!({"type": "string", "description": "URL the daemon fetches the media from"}));
-                add_prop(&mut s, "caption", json!({"type": "string", "description": "optional caption"}));
-                add_prop(&mut s, "filename", json!({"type": "string", "description": "filename for documents"}));
-                add_prop(&mut s, "mime", json!({"type": "string", "description": "optional mime override"}));
+                add_prop(
+                    &mut s,
+                    "type",
+                    json!({"type": "string", "enum": ["image", "video", "audio", "voice", "document", "sticker"], "description": "media kind (default image)"}),
+                );
+                add_prop(
+                    &mut s,
+                    "b64",
+                    json!({"type": "string", "description": "base64-encoded media bytes (64 MiB max)"}),
+                );
+                add_prop(
+                    &mut s,
+                    "url",
+                    json!({"type": "string", "description": "URL the daemon fetches the media from"}),
+                );
+                add_prop(
+                    &mut s,
+                    "caption",
+                    json!({"type": "string", "description": "optional caption"}),
+                );
+                add_prop(
+                    &mut s,
+                    "filename",
+                    json!({"type": "string", "description": "filename for documents (defaults to the URL's last path segment)"}),
+                );
+                add_prop(
+                    &mut s,
+                    "mime",
+                    json!({"type": "string", "description": "optional mime override"}),
+                );
+                add_prop(
+                    &mut s,
+                    "duration",
+                    json!({"type": "integer", "description": "duration in seconds for audio/video/voice notes"}),
+                );
                 s
             },
             read_only: false,
@@ -437,8 +482,16 @@ fn tool_defs() -> Vec<ToolDef> {
                     ("msg_id", "WhatsApp message id", true),
                     ("emoji", "emoji to react with; empty removes", true),
                 ]);
-                add_prop(&mut s, "sender", json!({"type": "string", "description": "original sender jid in group chats"}));
-                add_prop(&mut s, "from_me", json!({"type": "boolean", "description": "react to your own message"}));
+                add_prop(
+                    &mut s,
+                    "sender",
+                    json!({"type": "string", "description": "original sender jid in group chats"}),
+                );
+                add_prop(
+                    &mut s,
+                    "from_me",
+                    json!({"type": "boolean", "description": "react to your own message"}),
+                );
                 s
             },
             read_only: false,
@@ -458,7 +511,11 @@ fn tool_defs() -> Vec<ToolDef> {
             description: "Show or stop the typing indicator in a chat.",
             schema: {
                 let mut s = str_schema(&[("to", "chat jid or phone", true)]);
-                add_prop(&mut s, "typing", json!({"type": "boolean", "description": "true to show composing, false to stop (default true)"}));
+                add_prop(
+                    &mut s,
+                    "typing",
+                    json!({"type": "boolean", "description": "true to show composing, false to stop (default true)"}),
+                );
                 s
             },
             read_only: false,
@@ -467,14 +524,22 @@ fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "whatsapp_revoke_message",
             scope: "admin",
-            description: "Delete a previously sent message for everyone (admin scope).",
+            description: "Delete a message for everyone: own messages, or any message in a group this device administers (admin scope).",
             schema: {
                 let mut s = str_schema(&[
                     ("to", "chat jid or phone", true),
                     ("msg_id", "WhatsApp message id", true),
                 ]);
-                add_prop(&mut s, "sender", json!({"type": "string", "description": "original sender jid in group chats"}));
-                add_prop(&mut s, "from_me", json!({"type": "boolean", "description": "message was sent by this device"}));
+                add_prop(
+                    &mut s,
+                    "sender",
+                    json!({"type": "string", "description": "original sender jid in group chats"}),
+                );
+                add_prop(
+                    &mut s,
+                    "from_me",
+                    json!({"type": "boolean", "description": "message was sent by this device"}),
+                );
                 s
             },
             read_only: false,
@@ -486,7 +551,11 @@ fn tool_defs() -> Vec<ToolDef> {
             description: "Edit the text of a message previously sent by this device (chat + msg_id).",
             schema: str_schema(&[
                 ("chat", "chat jid or phone the message belongs to", true),
-                ("msg_id", "WhatsApp message id of the original message", true),
+                (
+                    "msg_id",
+                    "WhatsApp message id of the original message",
+                    true,
+                ),
                 ("text", "replacement message body", true),
             ]),
             read_only: false,
@@ -510,7 +579,11 @@ fn tool_defs() -> Vec<ToolDef> {
             description: "Create a WhatsApp group with the given subject and initial members (admin scope).",
             schema: {
                 let mut s = str_schema(&[("subject", "group subject", true)]);
-                add_prop(&mut s, "members", json!({"type": "string", "description": "comma-separated member phone numbers or jids"}));
+                add_prop(
+                    &mut s,
+                    "members",
+                    json!({"type": "string", "description": "comma-separated member phone numbers or jids"}),
+                );
                 s
             },
             read_only: false,
@@ -520,19 +593,33 @@ fn tool_defs() -> Vec<ToolDef> {
             name: "whatsapp_group_participants",
             scope: "admin",
             description: "Add, remove, promote or demote participants of a group (admin scope).",
-            schema: str_schema(&[
-                ("jid", "group jid", true),
-                ("action", "add|remove|promote|demote (default add)", true),
-                ("members", "comma-separated member phone numbers or jids", true),
-            ]),
+            schema: {
+                let mut s = str_schema(&[
+                    ("jid", "group jid", true),
+                    (
+                        "members",
+                        "comma-separated member phone numbers or jids",
+                        true,
+                    ),
+                ]);
+                add_prop(
+                    &mut s,
+                    "action",
+                    json!({
+                        "type": "string",
+                        "enum": ["add", "remove", "promote", "demote"],
+                        "description": "participant change to apply (default add)",
+                    }),
+                );
+                s
+            },
             read_only: false,
             destructive: true,
         },
         ToolDef {
             name: "whatsapp_pair_start",
             scope: "admin",
-            description:
-                "Start device pairing and return a pairing code for the given phone number (admin scope).",
+            description: "Start device pairing and return a pairing code for the given phone number (admin scope).",
             schema: str_schema(&[(
                 "phone",
                 "phone number of this device, international format, digits",
@@ -560,8 +647,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "whatsapp_logout",
             scope: "admin",
-            description:
-                "Unlink the WhatsApp device and wipe the local session; a fresh pairing is required afterwards (admin scope).",
+            description: "Unlink the WhatsApp device and wipe the local session; a fresh pairing is required afterwards (admin scope).",
             schema: str_schema(&[]),
             read_only: false,
             destructive: true,
@@ -595,9 +681,15 @@ async fn execute_tool(
             caller.scopes.join(" ")
         ));
     }
+    // Bound concurrent tool work: media sends hold up to 64 MiB in memory.
+    let permits = TOOL_PERMITS.get_or_init(|| tokio::sync::Semaphore::new(4));
+    let _permit = tokio::time::timeout(Duration::from_secs(30), permits.acquire())
+        .await
+        .map_err(|_| "server busy: too many concurrent tool calls".to_string())?
+        .map_err(|_| "server shutting down".to_string())?;
     let s = |key: &str| args.get(key).and_then(|v| v.as_str());
     match name {
-        "whatsapp_status" => Ok(state.status()),
+        "whatsapp_status" => Ok(status_for_caller(state, caller)),
         "whatsapp_list_groups" => {
             let client = require_client(state).await?;
             let list = client
@@ -625,6 +717,12 @@ async fn execute_tool(
             if text.is_empty() {
                 return Err("'text' must not be empty".into());
             }
+            if text.len() > crate::api::MAX_TEXT_BYTES {
+                return Err(format!(
+                    "'text' exceeds the {} byte limit",
+                    crate::api::MAX_TEXT_BYTES
+                ));
+            }
             let client = require_client(state).await?;
             let result = client
                 .send_text(to, text.to_string())
@@ -641,7 +739,10 @@ async fn execute_tool(
             let to = parse_target(s("to").ok_or("missing 'to' argument")?)?;
             let msg_id = s("msg_id").ok_or("missing 'msg_id' argument")?;
             let emoji = s("emoji").unwrap_or("").to_string();
-            let from_me = args.get("from_me").and_then(|v| v.as_bool()).unwrap_or(false);
+            let from_me = args
+                .get("from_me")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let sender = optional_jid(s("sender"))?;
             let client = require_client(state).await?;
             let target = message_ref(&to, msg_id, sender.as_ref(), from_me)?;
@@ -677,7 +778,10 @@ async fn execute_tool(
         "whatsapp_revoke_message" => {
             let to = parse_target(s("to").ok_or("missing 'to' argument")?)?;
             let msg_id = s("msg_id").ok_or("missing 'msg_id' argument")?;
-            let from_me = args.get("from_me").and_then(|v| v.as_bool()).unwrap_or(false);
+            let from_me = args
+                .get("from_me")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let sender = optional_jid(s("sender"))?;
             let client = require_client(state).await?;
             let target = message_ref(&to, msg_id, sender.as_ref(), from_me)?;
@@ -693,6 +797,12 @@ async fn execute_tool(
             let text = s("text").ok_or("missing 'text' argument")?;
             if text.is_empty() {
                 return Err("text must not be empty".into());
+            }
+            if text.len() > crate::api::MAX_TEXT_BYTES {
+                return Err(format!(
+                    "text exceeds the {} byte limit",
+                    crate::api::MAX_TEXT_BYTES
+                ));
             }
             let stored = state
                 .stored_message(&chat.to_string(), msg_id)
@@ -779,11 +889,35 @@ async fn execute_tool(
             }
             let client = require_client(state).await?;
             let outcome = match action.as_str() {
-                "add" => client.groups().add_participants(jid.clone(), &members).await,
-                "remove" => client.groups().remove_participants(jid.clone(), &members).await,
-                "promote" => client.groups().promote_participants(jid.clone(), &members).await,
-                "demote" => client.groups().demote_participants(jid.clone(), &members).await,
-                other => return Err(format!("unsupported action '{other}' (add|remove|promote|demote)")),
+                "add" => {
+                    client
+                        .groups()
+                        .add_participants(jid.clone(), &members)
+                        .await
+                }
+                "remove" => {
+                    client
+                        .groups()
+                        .remove_participants(jid.clone(), &members)
+                        .await
+                }
+                "promote" => {
+                    client
+                        .groups()
+                        .promote_participants(jid.clone(), &members)
+                        .await
+                }
+                "demote" => {
+                    client
+                        .groups()
+                        .demote_participants(jid.clone(), &members)
+                        .await
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported action '{other}' (add|remove|promote|demote)"
+                    ));
+                }
             };
             outcome
                 .map(|responses| {
@@ -811,7 +945,9 @@ async fn execute_tool(
             client
                 .wait_for_socket_ready(Duration::from_secs(20))
                 .await
-                .map_err(|_| "whatsapp socket not ready; try again or restart pairing".to_string())?;
+                .map_err(|_| {
+                    "whatsapp socket not ready; try again or restart pairing".to_string()
+                })?;
             let options = whatsapp_rust::pair_code::PairCodeOptions {
                 phone_number: digits,
                 show_push_notification: true,
@@ -837,13 +973,15 @@ async fn execute_tool(
             Ok(state.status())
         }
         "whatsapp_logout" => {
-            state.note_manual_logout();
             if let Some(client) = state.client().await {
                 if !client.is_logged_in() {
                     return Err("not paired".into());
                 }
+                state.note_manual_logout();
                 let report = client.logout().await;
                 log::info!("mcp logout completed: {:?}", report.shutdown);
+            } else {
+                state.note_manual_logout();
             }
             crate::start_bot(state.clone(), true).await?;
             Ok(json!({"ok": true, "message": "device unlinked; scan a fresh qr to pair again"}))
@@ -857,6 +995,23 @@ fn optional_jid(raw: Option<&str>) -> Result<Option<whatsapp_rust::Jid>, String>
         None | Some("") => Ok(None),
         Some(raw) => Ok(Some(parse_target(raw)?)),
     }
+}
+
+/// Concurrency limiter for tool execution (media sends are memory-heavy).
+static TOOL_PERMITS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+/// Status payload for an MCP agent. Read-only callers must not receive the
+/// live pairing code: it lets whoever reads it link a device (an admin-only
+/// capability), so it is redacted unless the caller holds `admin`.
+fn status_for_caller(state: &SharedState, caller: &Caller) -> Value {
+    let mut status = state.status();
+    if !has_scope(&caller.scopes, "admin")
+        && let Some(pairing) = status.get_mut("pairing").and_then(|v| v.as_object_mut())
+    {
+        pairing.insert("pair_code".to_string(), Value::String(String::new()));
+        pairing.insert("pair_code_redacted".to_string(), Value::Bool(true));
+    }
+    status
 }
 
 /// Jid parse shared with the REST handlers.
@@ -891,37 +1046,37 @@ async fn send_media_tool(state: &SharedState, args: &Value) -> Result<Value, Str
     let s = |key: &str| args.get(key).and_then(|v| v.as_str());
     let to = parse_target(s("to").ok_or("missing 'to' argument")?)?;
     let media_kind = s("type").unwrap_or("image").to_ascii_lowercase();
-    let caption = s("caption").map(|v| v.to_string());
-    let filename = s("filename").map(|v| v.to_string());
-    let mime_override = s("mime").map(|v| v.to_string());
-
-    let bytes: Vec<u8> = if let Some(b64) = s("b64") {
-        let stripped = b64.split(',').next_back().unwrap_or(b64);
-        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, stripped.trim())
-            .map_err(|e| format!("invalid base64 payload: {e}"))?
-    } else if let Some(url) = s("url") {
-        crate::webhook::fetch_media(state, url, 64 * 1024 * 1024)
-            .await
-            .map(|(bytes, _)| bytes)?
-    } else {
-        return Err("provide either 'url' or 'b64' for the media payload".into());
-    };
-    if bytes.is_empty() {
-        return Err("media payload is empty".into());
-    }
-    let client = require_client(state).await?;
+    // Validate the kind before fetching/decoding up to 64 MiB for it.
     let media_type = match media_kind.as_str() {
         "image" => whatsapp_rust::wacore::download::MediaType::Image,
         "video" => whatsapp_rust::wacore::download::MediaType::Video,
-        "audio" => whatsapp_rust::wacore::download::MediaType::Audio,
+        "audio" | "voice" => whatsapp_rust::wacore::download::MediaType::Audio,
         "document" => whatsapp_rust::wacore::download::MediaType::Document,
         "sticker" => whatsapp_rust::wacore::download::MediaType::Sticker,
         other => {
             return Err(format!(
-                "unsupported media type '{other}' (image|video|audio|document|sticker)"
-            ))
+                "unsupported media type '{other}' (image|video|audio|voice|document|sticker)"
+            ));
         }
     };
+    let caption = s("caption").map(|v| v.to_string());
+    let filename = s("filename")
+        .map(|v| v.to_string())
+        .or_else(|| s("url").and_then(crate::api::filename_from_url));
+    let mime_override = s("mime").map(|v| v.to_string());
+    let duration_secs = args
+        .get("duration")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(u32::MAX as u64) as u32);
+
+    // Agents get the strict policy: media URLs must resolve to public
+    // addresses, so a send-scoped token cannot read internal HTTP responses.
+    let (bytes, fetched_mime) = crate::api::read_media_payload(args, false).await?;
+    let mime_override = mime_override.or(fetched_mime);
+    if bytes.is_empty() {
+        return Err("media payload is empty".into());
+    }
+    let client = require_client(state).await?;
     let upload = client
         .upload(
             bytes,
@@ -944,11 +1099,20 @@ async fn send_media_tool(state: &SharedState, args: &Value) -> Result<Value, Str
             let mut opts = whatsapp_rust::media::VideoOptions::default();
             opts.caption = caption;
             opts.mimetype = mime_override;
+            if let Some(d) = duration_secs {
+                opts.duration_seconds = Some(d);
+            }
             whatsapp_rust::media::video_message(upload, opts)
         }
-        "audio" => {
+        "audio" | "voice" => {
             let mut opts = whatsapp_rust::media::AudioOptions::default();
             opts.mimetype = mime_override;
+            if media_kind == "voice" {
+                opts.ptt = Some(true);
+            }
+            if let Some(d) = duration_secs {
+                opts.duration_seconds = Some(d);
+            }
             whatsapp_rust::media::audio_message(upload, opts)
         }
         "document" => {
@@ -996,8 +1160,13 @@ fn wa_sticker(
 
 // ---------------------------------------------------------------- oauth: RS
 
-async fn oauth_protected_resource(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    let base = metadata_base(&state, &headers).trim_end_matches('/').to_string();
+async fn oauth_protected_resource(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Response {
+    let base = metadata_base(&state, &headers)
+        .trim_end_matches('/')
+        .to_string();
     Json(json!({
         "resource": canonical_resource(state.cfg.mcp_base_url.as_deref(), host_of(&headers)),
         "resource_metadata": format!("{base}/.well-known/oauth-protected-resource"),
@@ -1012,7 +1181,9 @@ async fn oauth_authorization_server(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Response {
-    let base = metadata_base(&state, &headers).trim_end_matches('/').to_string();
+    let base = metadata_base(&state, &headers)
+        .trim_end_matches('/')
+        .to_string();
     Json(json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/oauth/authorize"),
@@ -1043,7 +1214,7 @@ async fn oauth_register(State(state): State<SharedState>, body: Bytes) -> Respon
                     "error_description": format!("parse error: {e}"),
                 })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let uris: Vec<String> = req
@@ -1091,7 +1262,9 @@ async fn oauth_authorize(
     QueryRaw(query): QueryRaw,
     headers: HeaderMap,
 ) -> Response {
-    let base = metadata_base(&state, &headers).trim_end_matches('/').to_string();
+    let base = metadata_base(&state, &headers)
+        .trim_end_matches('/')
+        .to_string();
     let get = |key: &str| query.get(key).map(|s| s.as_str()).unwrap_or("");
     if get("response_type") != "code" {
         return error_page("unsupported_response_type", "response_type must be 'code'");
@@ -1114,8 +1287,16 @@ async fn oauth_authorize(
         Err(e) => return error_page("invalid_scope", &e),
     };
     let code_challenge = get("code_challenge").to_string();
-    if get("code_challenge_method") != "S256" || code_challenge.is_empty() {
-        return error_page("invalid_request", "PKCE S256 code_challenge is required");
+    // RFC 7636: 43-128 characters of the base64url alphabet.
+    let challenge_ok = (43..=128).contains(&code_challenge.len())
+        && code_challenge
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if get("code_challenge_method") != "S256" || !challenge_ok {
+        return error_page(
+            "invalid_request",
+            "PKCE S256 code_challenge (43-128 base64url chars) is required",
+        );
     }
     let resource = get("resource").to_string();
     if resource.is_empty() {
@@ -1123,6 +1304,16 @@ async fn oauth_authorize(
             "invalid_request",
             "resource parameter is required (RFC 8707)",
         );
+    }
+    // The resource is the audience the token is bound to: it must be this
+    // daemon's own MCP endpoint, never an arbitrary URI.
+    let expected = canonical_resource(state.cfg.mcp_base_url.as_deref(), host_of(&headers));
+    if resource != expected {
+        return error_page("invalid_target", &format!("resource must be '{expected}'"));
+    }
+    let oauth_state = get("state").to_string();
+    if oauth_state.len() > 512 {
+        return error_page("invalid_request", "state is limited to 512 characters");
     }
 
     let pending = PendingAuth {
@@ -1133,7 +1324,7 @@ async fn oauth_authorize(
         scope: scopes.join(" "),
         resource,
         code_challenge,
-        state: get("state").to_string(),
+        state: oauth_state,
         created_unix: now_unix(),
         expires_unix: now_unix() + PENDING_TTL_SECS,
     };
@@ -1154,8 +1345,7 @@ async fn oauth_authorize(
              under <b>MCP for AI agents</b> or via \
              <code>configctl whatsappbridge mcpapprove {}</code>.</p>\
              <p id=\"status\">Waiting for approval&hellip; <a href=\"{}\">this page</a> redirects \
-             automatically once approved. Keep it open.</p>\
-             <script>setInterval(function(){{location.reload()}}, 4000);</script>",
+             automatically once approved. Keep it open.</p>",
             html_escape(&client.client_name),
             html_escape(&scopes.join(" ")),
             html_escape(&request_id),
@@ -1185,8 +1375,12 @@ async fn oauth_authorize_wait(
     if let Some(code) = store.code_for_request(request_id) {
         let mut location = code.redirect_uri.clone();
         let query = match code.state.is_empty() {
-            true => format!("code={}", code.code),
-            false => format!("code={}&state={}", code.code, urlencode(&code.state)),
+            true => format!("code={}", crate::api::urlencode(&code.code)),
+            false => format!(
+                "code={}&state={}",
+                crate::api::urlencode(&code.code),
+                crate::api::urlencode(&code.state)
+            ),
         };
         let sep = if location.contains('?') { '&' } else { '?' };
         match location.find('#') {
@@ -1196,13 +1390,21 @@ async fn oauth_authorize_wait(
                 location.push_str(&query);
             }
         }
-        return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
+        return (
+            StatusCode::FOUND,
+            [
+                (header::LOCATION, location),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+        )
+            .into_response();
     }
     if store.get_pending(request_id).is_some() {
-        return html_page(
+        return html_page_with(
             StatusCode::OK,
             "<h2>Pending admin approval&hellip;</h2>\
-             <script>setInterval(function(){location.reload()}, 4000);</script>",
+             <p>This page refreshes automatically once an administrator decides.</p>",
+            Some(4),
         );
     }
     html_page(
@@ -1219,11 +1421,19 @@ async fn oauth_token(State(state): State<SharedState>, body: Bytes) -> Response 
     let grant_type = get("grant_type");
     let client_id = get("client_id");
     if client_id.is_empty() {
-        return token_error(StatusCode::UNAUTHORIZED, "invalid_client", "client_id is required");
+        return token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "client_id is required",
+        );
     }
     let store = state.mcp_store();
     if store.client(&client_id).is_none() {
-        return token_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client_id");
+        return token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "unknown client_id",
+        );
     }
     let resource = {
         let r = get("resource");
@@ -1243,7 +1453,7 @@ async fn oauth_token(State(state): State<SharedState>, body: Bytes) -> Response 
                 StatusCode::BAD_REQUEST,
                 "unsupported_grant_type",
                 &format!("unsupported grant_type '{other}'"),
-            )
+            );
         }
     };
     match token {
@@ -1301,8 +1511,11 @@ fn urldecode(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            // Decode over bytes: slicing the &str at arbitrary indices would
+            // panic on a multi-byte UTF-8 character after '%'.
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(v);
                     i += 3;
                 } else {
@@ -1323,19 +1536,6 @@ fn urldecode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn urlencode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 fn parse_form(body: &Bytes) -> HashMap<String, String> {
     urldecode_pairs(String::from_utf8_lossy(body).trim())
 }
@@ -1348,11 +1548,32 @@ fn html_escape(raw: &str) -> String {
 }
 
 fn html_page(status: StatusCode, body: &str) -> Response {
+    html_page_with(status, body, None)
+}
+
+/// Renders a tiny self-contained page. `refresh_secs` uses a meta refresh
+/// rather than an inline script so a strict CSP can be served with it.
+fn html_page_with(status: StatusCode, body: &str, refresh_secs: Option<u32>) -> Response {
+    let refresh = refresh_secs
+        .map(|secs| format!("<meta http-equiv=\"refresh\" content=\"{secs}\">"))
+        .unwrap_or_default();
     (
         status,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::X_FRAME_OPTIONS, "DENY".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+                 form-action 'none'; frame-ancestors 'none'"
+                    .to_string(),
+            ),
+        ],
         format!(
-            "<!doctype html><html><head><title>WhatsApp Bridge MCP</title>\
+            "<!doctype html><html><head><meta charset=\"utf-8\">{refresh}\
+             <title>WhatsApp Bridge MCP</title>\
              <style>body{{font-family:sans-serif;max-width:36em;margin:3rem auto;padding:0 1rem}}\
              code{{background:#f4f4f4;padding:.1em .3em}}</style></head>\
              <body>{body}</body></html>"

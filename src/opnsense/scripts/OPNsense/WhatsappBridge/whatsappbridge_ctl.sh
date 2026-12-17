@@ -27,18 +27,43 @@ svc_cmd() {
 }
 
 api() {
-    # $1 = method, $2 = path; optional body built by api_body() from env
-    METHOD="$1" PATH_="$2" \
-    DATA_DIR="$(read_cfg data_dir /var/db/whatsapp-bridge)" \
-    PORT="$(read_cfg listen_port 9510)" \
-    BODY="${API_BODY:-}" python3 - <<'PY'
-import json, os, sys, urllib.request, urllib.error
+    # $1 = method, $2 = path; optional JSON body via $API_BODY.
+    # One python process does config lookup + request: this runs on every UI
+    # interaction, so the extra interpreter startups are worth avoiding.
+    METHOD="$1" PATH_="$2" BODY="${API_BODY:-}" TIMEOUT="${API_TIMEOUT:-30}" python3 - <<'PY'
+import json, os, urllib.error, urllib.request, xml.etree.ElementTree as ET
 
-data_dir = os.environ.get("DATA_DIR", "/var/db/whatsapp-bridge")
-port = os.environ.get("PORT", "9510")
+def cfg(key, default):
+    try:
+        root = ET.parse("/conf/config.xml").getroot()
+        el = root.find("./OPNsense/WhatsappBridge/general/" + key)
+        text = (el.text or "").strip() if el is not None else ""
+        return text or default
+    except Exception:
+        return default
+
+data_dir = cfg("data_dir", "/var/db/whatsapp-bridge")
+port = cfg("listen_port", "9510")
+# The daemon binds WHATSAPP_LISTEN, which may be a specific interface
+# address rather than a wildcard; connect where it actually listens.
+listen = cfg("listen_address", "0.0.0.0").strip()
+host_part = listen.strip("[]")
+if host_part == "::":
+    host = "[::1]"
+elif host_part in ("", "0.0.0.0"):
+    host = "127.0.0.1"
+elif ":" in host_part:
+    host = "[" + host_part + "]"
+else:
+    host = host_part
+
 method = os.environ.get("METHOD", "GET")
 path = os.environ.get("PATH_", "/api/v1/status")
 body = os.environ.get("BODY", "")
+try:
+    timeout = float(os.environ.get("TIMEOUT") or 30)
+except ValueError:
+    timeout = 30.0
 
 token = ""
 try:
@@ -47,14 +72,17 @@ try:
 except Exception:
     pass
 
-req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
-req.add_header("Authorization", f"Bearer {token}")
+req = urllib.request.Request("http://%s:%s%s" % (host, port, path), method=method)
+req.add_header("Authorization", "Bearer " + token)
 data = None
 if body:
     data = body.encode()
     req.add_header("Content-Type", "application/json")
 try:
-    with urllib.request.urlopen(req, data=data, timeout=60) as resp:
+    # Loopback only: never route the API call through an http_proxy from the
+    # environment.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, data=data, timeout=timeout) as resp:
         print(resp.read().decode() or "{}")
 except urllib.error.HTTPError as e:
     try:
@@ -80,11 +108,17 @@ reconfigure() {
     fi
     ENABLED="$(read_cfg enabled 0)"
     if [ "$ENABLED" = "1" ]; then
-        svc_cmd restart || svc_cmd start || true
+        # Report a failed start instead of a blanket success: the UI claims
+        # "saved and applied" and the operator would otherwise chase ghosts.
+        if svc_cmd restart || svc_cmd start; then
+            echo '{"ok":true,"action":"reconfigure"}'
+        else
+            echo '{"ok":false,"error":"service failed to start; see Logs"}'
+        fi
     else
         svc_cmd stop || true
+        echo '{"ok":true,"action":"reconfigure"}'
     fi
-    echo '{"ok":true,"action":"reconfigure"}'
 }
 
 case "$ACTION" in
@@ -110,7 +144,7 @@ case "$ACTION" in
                 fi
             fi
         fi
-        DAEMON="$(api GET /api/v1/status)"
+        DAEMON="$(API_TIMEOUT=5 api GET /api/v1/status)"
         INSTALLED="$INSTALLED" RUNNING="$RUNNING" PID="$PID" \
         PORT="$(read_cfg listen_port 9510)" DAEMON="$DAEMON" python3 - <<'PY'
 import json, os
@@ -126,8 +160,8 @@ out = {
     "listen_port": os.environ.get("PORT", "9510"),
 }
 for key in ("connected", "logged_in", "session", "device_name", "uptime_secs", "restarts",
-            "webhook_enabled", "history_sync", "stored_messages", "last_message_ts",
-            "ban", "client_expires_at", "client_outdated", "webhook_last_error",
+            "webhook_enabled", "webhook_last_error", "webhook_dropped", "history_sync",
+            "stored_messages", "last_message_ts", "ban", "client_expires_at", "client_outdated",
             "version", "pairing", "phone"):
     if key in daemon:
         out[key] = daemon[key]
@@ -168,12 +202,31 @@ PY
     logout)       api POST /api/v1/logout ;;
     tools)
         # Only fixed daemon routes are available to the OPNsense tools page.
-        # The JSON body arrives encoded so configd never expands user text.
+        # The GUI passes a temp-file path (configd caps requests at 4 KB); the
+        # configctl CLI may still pass base64.
         if ! REQUEST="$(python3 - "${2:-}" "${3:-}" <<'PYCTL'
 import base64
 import json
+import os
 import sys
 from urllib.parse import urlencode
+
+def load_payload(arg):
+    if arg.startswith("/"):
+        with open(arg, "rb") as fh:
+            raw = fh.read(65537)
+        try:
+            if len(raw) > 65536:
+                raise ValueError("payload too large")
+            return json.loads(raw)
+        finally:
+            # Only remove files the GUI created (tempnam prefix wab-).
+            if os.path.basename(arg).startswith("wab-"):
+                try:
+                    os.unlink(arg)
+                except OSError:
+                    pass
+    return json.loads(base64.b64decode(arg, validate=True))
 
 operation, payload = sys.argv[1:]
 reads = {"groups": "/groups", "messages": "/messages", "agents": "/mcp/agents",
@@ -190,7 +243,7 @@ writes = {
     "client-revoke": "/mcp/clients/revoke", "approval": "/mcp/approve",
 }
 try:
-    body = json.loads(base64.b64decode(payload, validate=True))
+    body = load_payload(payload)
     if not isinstance(body, dict):
         sys.exit(1)
     if operation in reads:
@@ -205,7 +258,7 @@ try:
         print("POST", "/api/v1" + writes[operation], json.dumps(body, separators=(",", ":")))
     else:
         sys.exit(1)
-except (ValueError, TypeError):
+except (OSError, ValueError, TypeError):
     sys.exit(1)
 PYCTL
         )"; then
@@ -235,6 +288,35 @@ print(json.dumps(d))')" \
         TO="${2:-}"; TEXT="${3:-}"
         API_BODY="$(TO="$TO" TEXT="$TEXT" python3 -c 'import json,os; print(json.dumps({"to": os.environ["TO"], "text": os.environ["TEXT"]}))')" \
             api POST /api/v1/send/text
+        ;;
+    sendtextjson)
+        # The JSON body arrives in a private temp file: configd truncates
+        # command lines at 4096 bytes, and a cut inside a quoted argument can
+        # even parse as a silently shortened message.
+        FILE="${2:-}"
+        API_BODY="$(python3 - "$FILE" <<'PYSTR'
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path, "rb") as fh:
+        raw = fh.read(65537)
+    if len(raw) > 65536:
+        sys.exit(1)
+    body = json.loads(raw)
+    if not isinstance(body, dict) or not body.get("to") or not body.get("text"):
+        sys.exit(1)
+    print(json.dumps(body, separators=(",", ":")))
+except Exception:
+    sys.exit(1)
+finally:
+    if os.path.basename(path).startswith("wab-"):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+PYSTR
+)" || { echo '{"ok":false,"error":"Unsupported message payload"}'; exit 1; }
+        api POST /api/v1/send/text
         ;;
     webhooktest) api POST /api/v1/webhook/test ;;
     mcp-agents)  api GET /api/v1/mcp/agents ;;

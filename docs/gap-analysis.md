@@ -3,9 +3,12 @@
 > **Resolution (2026-12-15):** P0, P1 and P2 items are implemented in release 1.3.0 —
 > bounded media download, undecryptable/ban/outdated/expiration handling, receipt-driven
 > read flags, pairing UX events, webhook retries, inbound kind coverage, edit/forward,
-> voice notes, contact validation and group administration (REST + MCP). Item-by-item
-> notes below are kept for reference; §5 rows that remain unexposed (status posting,
-> media re-upload, communities/newsletters/business/labels) stay deliberate scope cuts.
+> voice notes, contact validation and group administration (REST + MCP). 1.3.1 then
+> hardened the transport edges (pinned-DNS media fetch with an agent/public-only policy,
+> bounded webhook queue, 0600 message store, configd payload files, OAuth resource/code
+> handling, CSP on both UIs); see CHANGELOG. Item-by-item notes below are kept for
+> reference; §5 rows that remain unexposed (status posting, media re-upload,
+> communities/newsletters/business/labels) stay deliberate scope cuts.
 
 Audited 2026-12-15 against the exact pinned sources (`whatsapp-rust` 0.8.0 + `wacore` 0.8.0 from crates.io, published 2026-11-30) and upstream git history (`oxidezap/whatsapp-rust`) through 2026-12-14. Scope: every library touchpoint in `daemon/src` (builder, events, client subsystems, media, storage) — the OPNsense plugin layer was audited separately and conforms.
 
