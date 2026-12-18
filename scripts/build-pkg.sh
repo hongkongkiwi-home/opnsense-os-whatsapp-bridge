@@ -55,7 +55,7 @@ origin: "net/os-whatsapp-bridge"
 categories: ["net"]
 licenses: ["BSD2CLAUSE"]
 comment: "Always-on WhatsApp bridge daemon with a REST/SSE API"
-www: "https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge"
+www: "https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge"
 maintainer: "andy@starship.nexus"
 prefix: "/"
 abi: "${ABI}"

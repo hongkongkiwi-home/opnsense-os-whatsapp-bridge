@@ -5,8 +5,8 @@
 **Always-on WhatsApp bridge for OPNsense — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents).**
 
 <p>
-  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
-  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge?label=release" alt="Latest Release" /></a>
+  <a href="https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge?label=release" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause" /></a>
   <img src="https://img.shields.io/badge/OPNsense-24%20%2F%2025%20%2F%2026-D94F00.svg" alt="OPNsense 24 / 25 / 26" />
   <img src="https://img.shields.io/badge/FreeBSD-14%20amd64-AB2B28.svg" alt="FreeBSD 14 amd64" />
@@ -16,7 +16,7 @@
 
 ---
 
-Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents). Part of the [hongkongkiwi-opnsense](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection ([opnsense-packages](https://github.com/hongkongkiwi-opnsense/opnsense-packages)).
+Always-on **WhatsApp bridge for OPNsense** — link your phone to your router and drive WhatsApp from any LAN automation through a token-protected REST + SSE API (with an optional [MCP](#mcp-endpoint-ai-agents) server for AI agents). Part of the [hongkongkiwi-selfhosted](https://github.com/hongkongkiwi-selfhosted) OPNsense plugin collection ([opnsense-packages](https://github.com/hongkongkiwi-selfhosted/opnsense-packages)).
 
 The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (the actively maintained pure-Rust WhatsApp multi-device library, MIT), managed through the OPNsense UI with configd service controls, syslog integration and a dashboard widget.
 
@@ -39,14 +39,14 @@ The daemon is a single Rust binary built on [whatsapp-rust](https://github.com/o
 
 ### Via the `opnsense-packages` repository (recommended)
 
-`os-whatsapp-bridge` is published in the unified [hongkongkiwi-opnsense/opnsense-packages](https://github.com/hongkongkiwi-opnsense/opnsense-packages) package repository so installs and upgrades work directly through OPNsense's plugin manager (`pkg`).
+`os-whatsapp-bridge` is published in the unified [hongkongkiwi-selfhosted/opnsense-packages](https://github.com/hongkongkiwi-selfhosted/opnsense-packages) package repository so installs and upgrades work directly through OPNsense's plugin manager (`pkg`).
 
 The latest catalog release is `v1.2.1`; `main` currently tracks `1.3.1` (see [CHANGELOG.md](CHANGELOG.md)).
 
 1. Register the package repository once on the OPNsense firewall (as `root`):
 
    ```sh
-   fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-opnsense/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+   fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-selfhosted/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
    ```
 
 2. Install the plugin from **System → Firmware → Plugins** in the OPNsense UI (search for `os-whatsapp-bridge`), or from the CLI:
@@ -57,19 +57,19 @@ The latest catalog release is `v1.2.1`; `main` currently tracks `1.3.1` (see [CH
 
 ### 1-line installer (latest GitHub release)
 
-Downloads and installs the latest `.pkg` from [GitHub Releases](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest) (falling back to source + the prebuilt `amd64` daemon binary):
+Downloads and installs the latest `.pkg` from [GitHub Releases](https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/releases/latest) (falling back to source + the prebuilt `amd64` daemon binary):
 
 ```sh
 # on the OPNsense firewall, as root
-fetch -o - https://raw.githubusercontent.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/main/scripts/install.sh | sh
+fetch -o - https://raw.githubusercontent.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/main/scripts/install.sh | sh
 ```
 
-You can also download a specific `os-whatsapp-bridge-<version>.pkg` asset from [Releases](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest) and run `pkg add -f os-whatsapp-bridge-<version>.pkg`.
+You can also download a specific `os-whatsapp-bridge-<version>.pkg` asset from [Releases](https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/releases/latest) and run `pkg add -f os-whatsapp-bridge-<version>.pkg`.
 
 ### From your dev machine
 
 ```sh
-git clone https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge
+git clone https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge
 cd opnsense-os-whatsapp-bridge
 ./scripts/deploy.sh root@192.168.30.1     # builds the FreeBSD daemon, syncs everything, reloads OPNsense
 ```
@@ -78,7 +78,7 @@ cd opnsense-os-whatsapp-bridge
 
 ```sh
 pkg install rust git
-git clone https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge
+git clone https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge
 cd opnsense-os-whatsapp-bridge
 sh scripts/build-freebsd.sh
 sh scripts/build-pkg.sh
@@ -272,14 +272,18 @@ scripts/          build-freebsd.sh, build-pkg.sh, deploy.sh, install.sh, uninsta
 .github/          CI: PHP/XML/shell tests + cargo test + native FreeBSD pkg build & release
 ```
 
+## TrueNAS / Docker
+
+Also packaged as a TrueNAS SCALE app in [`truenas-packages`](https://github.com/hongkongkiwi-selfhosted/truenas-packages/tree/main/apps/whatsapp-bridge): container image `ghcr.io/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge` built from this repository's `Dockerfile`.
+
 ## Related OPNsense Plugins
 
-Part of the [`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection:
+Part of the [`hongkongkiwi-selfhosted`](https://github.com/hongkongkiwi-selfhosted) OPNsense plugin collection:
 
-- **[`opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
-- **[`os-wechat-bridge`](https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge)** — Always-on pure-Rust WeChat (iLink) bridge with REST + SSE API.
-- **[`os-rustdesk-server`](https://github.com/hongkongkiwi-opnsense/opnsense-os-rustdesk-server)** — Self-hosted RustDesk ID/rendezvous (`hbbs`) and relay (`hbbr`) server.
+- **[`opnsense-packages`](https://github.com/hongkongkiwi-selfhosted/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
+- **[`os-wechat-bridge`](https://github.com/hongkongkiwi-selfhosted/opnsense-os-wechat-bridge)** — Always-on pure-Rust WeChat (iLink) bridge with REST + SSE API.
+- **[`os-rustdesk-server`](https://github.com/hongkongkiwi-selfhosted/opnsense-os-rustdesk-server)** — Self-hosted RustDesk ID/rendezvous (`hbbs`) and relay (`hbbr`) server.
 
 ## License
 
-[BSD-2-Clause](LICENSE). Maintained by [hongkongkiwi-opnsense](https://github.com/hongkongkiwi-opnsense). WhatsApp and the `whatsapp-rust` library are unaffected third parties; this plugin is not affiliated with Meta.
+[BSD-2-Clause](LICENSE). Maintained by [hongkongkiwi-selfhosted](https://github.com/hongkongkiwi-selfhosted). WhatsApp and the `whatsapp-rust` library are unaffected third parties; this plugin is not affiliated with Meta.

@@ -7,4 +7,4 @@ webhooks or the event stream, and inspecting recent traffic. Includes
 service controls, live status, dashboard widget, syslog integration, and
 optional CIDR allow-listing.
 
-WWW: https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge
+WWW: https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge

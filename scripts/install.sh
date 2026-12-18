@@ -3,13 +3,13 @@
 # Downloads the latest release package; falls back to source + release daemon binary.
 set -eu
 
-REPO_URL="${WAB_PLUGIN_REPO_URL:-https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge}"
+REPO_URL="${WAB_PLUGIN_REPO_URL:-https://github.com/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge}"
 TMPDIR="$(mktemp -d /tmp/wab-plugin-install.XXXXXX)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 LATEST=""
 if command -v fetch >/dev/null 2>&1; then
-    LATEST="$(fetch -qo - "https://api.github.com/repos/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge/releases/latest" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
+    LATEST="$(fetch -qo - "https://api.github.com/repos/hongkongkiwi-selfhosted/opnsense-os-whatsapp-bridge/releases/latest" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
 fi
 
 # Verifies a downloaded file against a SHA256SUMS asset (sha256sum format).
